@@ -24,6 +24,7 @@ const retention = 7 * 24 * time.Hour
 
 // state는 다시 시작해도 이어 가는 기록이다. 관측의 원문은 두지 않는다.
 type state struct {
+	Live      bool                 `json:"live"`
 	Watermark time.Time            `json:"watermark"`
 	Episodes  map[string]string    `json:"episodes,omitempty"` // 대조 대상별로 아직 복구를 확인하지 못한 사건
 	Cases     map[string]*handoff  `json:"cases,omitempty"`    // 사건별 지정 보고, 접수와 운영자 인수·해결은 별도다.
@@ -89,6 +90,8 @@ var errState = errors.New("AUDITMAN_STATE의 상태 파일을 읽거나 쓰지 �
 
 // monitor는 관측과 시간의 흐름을 사건으로 바꾼다. 고루틴 하나에서만 쓴다.
 type monitor struct {
+	lastActivity  map[string]time.Time
+	confirmed     time.Time
 	needEmergency bool
 	witness       *witness
 	operator      string
@@ -105,12 +108,16 @@ func openMonitor(path string, b *baseline) (*monitor, error) {
 			return nil, errState
 		}
 	}
-	m := &monitor{path: path, base: b, dirty: true}
+	m := &monitor{path: path, base: b, dirty: true, lastActivity: map[string]time.Time{}}
 	data, err := os.ReadFile(path)
 	if err == nil {
 		err = json.Unmarshal(data, &m.state)
+		if m.state.Live != b.live() {
+			return nil, errState
+		}
 	} else if errors.Is(err, fs.ErrNotExist) && path != "" {
 		err = nil
+		m.state.Live = b.live()
 	}
 	// 깨진 상태를 빈 상태로 바꾸면 열린 공백과 밀린 보고를 말없이 잃는다.
 	if err != nil {
@@ -288,6 +295,9 @@ func (m *monitor) observe(msg tongmun.Message, now time.Time) error {
 	if err := m.alive(o, at, now); err != nil {
 		return err
 	}
+	if m.base.live() && judged == judgedExplained && !at.After(now) && at.After(m.lastActivity[o.Service]) {
+		m.lastActivity[o.Service] = at
+	}
 	if judged != judgedUnexplained && judged != judgedUnversioned {
 		return nil
 	}
@@ -355,7 +365,14 @@ func (m *monitor) forget(now time.Time) {
 }
 
 func (m *monitor) send(r report, subject string, at time.Time) error {
-	r.Synthetic = true
+	r.Synthetic = !m.base.live()
+	if m.base.live() {
+		// 실관측에서는 원래 식별자와 주체를 사건 보고에 복제하지 않는다.
+		r.Publisher, r.Message, r.Actor, r.Target = "", "", "", ""
+		if r.Evidence != "" {
+			r.Evidence = digest(r.Service, r.Action, r.Evidence)
+		}
+	}
 	payload, err := json.Marshal(r)
 	if err != nil {
 		return errState

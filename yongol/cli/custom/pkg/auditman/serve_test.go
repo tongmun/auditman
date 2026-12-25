@@ -30,6 +30,144 @@ import (
 	tm "github.com/tangine/tangine/go/pkg/tangine"
 )
 
+// 자료는 전부 시험용이다. 실제 입력의 계약과 구별 조건을 로컬 모의 서비스로만 확인한다.
+func TestPrivateReadiness(t *testing.T) {
+	cfg, yaml := fileAudit(t)
+	cfg.Live = true
+	yaml += "  live: true\n"
+	b := startBus(t, yaml)
+	base, err := parseBaseline([]byte(yaml))
+	if err != nil || !base.live() {
+		t.Fatal("실관측 모드 설정 실패")
+	}
+	m, err := openMonitor(os.Getenv("AUDITMAN_STATE"), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Second)
+	writeBatch(t, cfg, now, false, []confirmation{}, true)
+	if _, err := cfg.read(); err == nil {
+		t.Fatal("합성 증거 허용")
+	}
+	if err := os.Chmod(cfg.EvidenceDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(cfg.EvidenceDir, 0700) })
+	for _, file := range []string{"publisher", "authority", "receiver", "probe", "operator"} {
+		path := filepath.Join(cfg.EvidenceDir, file+".json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replaced := strings.Replace(string(data), `"synthetic":true`, `"synthetic":false`, 1)
+		replaced = strings.Replace(replaced, stamp(now.Add(-time.Hour)), stamp(now.Add(-time.Second)), 1)
+		if err := os.WriteFile(path, []byte(replaced), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := cfg.read(); err == nil {
+		t.Fatal("필수 실측 다섯 항목 생략 허용")
+	}
+	proof := fields{"front_home_200": true, "decision_connected": true, "trman_catalog_200": true, "gateman_enforcing": true, "admin_authenticated": true, "down": false}
+	update := func() {
+		path := filepath.Join(cfg.EvidenceDir, "probe.json")
+		data, _ := json.Marshal(fields{"synthetic": false, "at": stamp(now), "rows": []fields{proof}})
+		if os.Chmod(path, 0600) != nil || os.WriteFile(path, data, 0600) != nil || os.Chmod(path, 0400) != nil {
+			t.Fatal("모의 증거 쓰기 실패")
+		}
+		m.mustTick(t, time.Now())
+		if err := m.save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update()
+	c, err := dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &server{client: c, monitor: m}
+	defer s.hangUp()
+	if s.healthy(time.Now()) {
+		t.Fatal("활동 없이 준비 완료")
+	}
+	f := activity(fields{"synthetic": false})
+	msg := message("sensor-runtime", "m1", now, f)
+	if _, j, err := assess(base, message("sensor-runtime", "test", now, activity(nil)), time.Now()); err != nil || j != judgedMalformed {
+		t.Fatal("합성 관측 허용")
+	}
+	delete(f, "synthetic")
+	if _, j, err := assess(base, message("sensor-runtime", "test", now, f), time.Now()); err != nil || j != judgedMalformed {
+		t.Fatal("표시 없는 관측 허용")
+	}
+	id := strings.Repeat("a", 32)
+	to := "auditman"
+	req := message("verify-bootstrap", id, now, fields{"synthetic": false, "source": "runtime", "service": "auditman", "action": "heartbeat"})
+	req.Subject, req.Kind, req.Recipient = "auditman", "command", &to
+	if !validVerification(req, time.Now()) || validVerification(req, now.Add(time.Minute)) {
+		t.Fatal("검증 요청 신선도 오류")
+	}
+	if s.healthy(time.Now()) || len(m.lastActivity) != 0 {
+		t.Fatal("검증 요청이 건강 증거가 됨")
+	}
+	m.mustObserve(t, msg, time.Now())
+	if err := m.save(); err != nil {
+		t.Fatal(err)
+	}
+	for key := range proof {
+		if key == "down" {
+			continue
+		}
+		proof[key] = false
+		update()
+		if s.healthy(time.Now()) {
+			t.Fatalf("필수 증거 %s 거짓인데 준비 완료", key)
+		}
+		proof[key] = true
+	}
+	update()
+	if !s.healthy(time.Now()) || s.healthy(now.Add(2*time.Hour)) {
+		t.Fatal("증거 신선도 확인 실패")
+	}
+	if err := s.updateReady("127.0.0.1:0"); err != nil || s.ready == nil {
+		t.Fatal("준비 검사 열기 실패")
+	}
+	conn, err := net.DialTimeout("tcp", s.ready.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	b.mu.Lock()
+	b.queue = append(b.queue, fields{"type": "delivery", "version": 1, "publisher": req.Publisher, "topic": req.Topic, "subject": req.Subject, "kind": req.Kind, "recipient": to, "id": id, "occurred_at": stamp(now), "payload": req.Payload})
+	b.next()
+	b.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	received, err := c.Receive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.verify(ctx, received); err != nil {
+		t.Fatal(err)
+	}
+	b.want("reply ready", "ack "+id)
+	b.mu.Lock()
+	reply := b.accepted["auditman-"+digest(req.Publisher, id)]
+	b.mu.Unlock()
+	if !reflect.DeepEqual(reply["reply_to"], fields{"id": id, "publisher": req.Publisher}) || !reflect.DeepEqual(reply["payload"], fields{"synthetic": false, "status": "ready", "message": id}) {
+		t.Fatal("검증 회신 범위 오류")
+	}
+	s.hangUp()
+	if s.ready != nil || s.healthy(time.Now()) {
+		t.Fatal("연결 종료 뒤 준비 상태 유지")
+	}
+	if _, err := openMonitor(os.Getenv("AUDITMAN_STATE"), mustBaseline(t)); err == nil {
+		t.Fatal("실관측 상태 파일 재사용")
+	}
+}
+
 // 실제 통문 SDK가 합성 관측을 받아 독립 기준과 대조하고 보고한 뒤 확인한다.
 func TestServeIntegrity(t *testing.T) {
 	hash := strings.Repeat("1", 64)
@@ -234,7 +372,11 @@ func (b *bus) handle(conn *websocket.Conn, f fields) bool {
 		}
 		if _, ok := b.accepted[id]; !ok {
 			p := f["payload"].(map[string]any)
-			b.events <- "publish " + p["kind"].(string) + " " + p["status"].(string)
+			if f["reply_to"] != nil {
+				b.events <- "reply " + p["status"].(string)
+			} else {
+				b.events <- "publish " + p["kind"].(string) + " " + p["status"].(string)
+			}
 		}
 		b.accepted[id] = f
 		if fault == "끊김" {

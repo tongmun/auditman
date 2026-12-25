@@ -69,16 +69,19 @@ type observation struct {
 }
 
 // parseObservation은 계약을 지킨 관측만 돌려준다.
-func parseObservation(m tongmun.Message, now time.Time) (observation, bool) {
+func parseObservation(m tongmun.Message, now time.Time, live bool) (observation, bool) {
 	var o observation
 	if m.Topic != topicObserved || m.OccurredAt.IsZero() || m.OccurredAt.After(now.Add(clockSkew)) {
 		return observation{}, false
 	}
-	if decodeStrict(m.Payload, &o) != nil || !o.Synthetic || !identifier(o.Service) || actions[o.Source] == nil {
+	var required struct {
+		Synthetic *bool `json:"synthetic"`
+	}
+	if decodeStrict(m.Payload, &o) != nil || json.Unmarshal(m.Payload, &required) != nil || required.Synthetic == nil || o.Synthetic == live || !identifier(o.Service) || actions[o.Source] == nil {
 		return observation{}, false
 	}
 	if o.Action == actionHeartbeat {
-		bare := observation{Synthetic: true, Source: o.Source, Service: o.Service, Action: o.Action}
+		bare := observation{Synthetic: !live, Source: o.Source, Service: o.Service, Action: o.Action}
 		return o, o == bare
 	}
 	ok := slices.Contains(actions[o.Source], o.Action) && identifier(o.Version, o.Target, o.Actor, o.Evidence) && validObject(o.Action, o.Object)
@@ -140,7 +143,7 @@ const (
 
 // assess는 관측을 기준과 대조한 사실을 만들고 정책에 판정을 맡긴다.
 func assess(b *baseline, m tongmun.Message, now time.Time) (observation, judgment, error) {
-	o, valid := parseObservation(m, now)
+	o, valid := parseObservation(m, now, b.live())
 	s := b.service(o.Service)
 	allowed, known := s.Versions[o.Version]
 	facts := map[string]any{

@@ -37,6 +37,9 @@ func Observe(c tm.Context, b tm.Backing) error {
 	if err != nil {
 		return err
 	}
+	if base.live() {
+		return errInput
+	}
 	_, judged, err := assess(base, tongmun.Message{
 		Publisher: in.Publisher, ID: in.ID, Topic: topicObserved, OccurredAt: in.OccurredAt, Payload: in.Payload,
 	}, time.Now())

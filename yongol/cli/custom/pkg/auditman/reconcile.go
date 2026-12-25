@@ -18,6 +18,7 @@ type witness struct {
 }
 
 type evidenceSnapshot struct {
+	proven        bool
 	at            time.Time
 	down          bool
 	messages      map[string]auditSummary
@@ -31,6 +32,7 @@ type operatorConfirmation struct {
 }
 
 func (m *monitor) inspectWitness(now time.Time) error {
+	m.confirmed = time.Time{}
 	if m.witness == nil {
 		return nil
 	}
@@ -54,6 +56,10 @@ func (m *monitor) inspectWitness(now time.Time) error {
 		if err := m.compareSummary(key, s.messages[key], w.grace, s.down, s.at); err != nil {
 			return err
 		}
+		a := s.messages[key]
+		if s.proven && !s.down && a.acceptedAt.After(m.confirmed) && s.at.Sub(a.acceptedAt) <= w.grace && matchedDelivery(a) {
+			m.confirmed = a.acceptedAt
+		}
 	}
 	for _, c := range s.confirmations {
 		h := m.state.Cases[c.incident]
@@ -74,6 +80,15 @@ func (m *monitor) inspectWitness(now time.Time) error {
 		}
 	}
 	return nil
+}
+
+func matchedDelivery(a auditSummary) bool {
+	for id := range a.expected {
+		if a.received[id] && !a.revoked[id] && !a.collectionGap[id] {
+			return true
+		}
+	}
+	return false
 }
 
 // 운영자 인계는 메시지 중개기와 공용 DB를 쓰지 않는다. 파일 한 개가 한 사건의 최신 상태다.

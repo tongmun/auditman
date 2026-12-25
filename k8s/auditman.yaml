@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: auditman
+  labels: {pod-security.kubernetes.io/enforce: restricted}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: auditman
+automountServiceAccountToken: false
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: auditman
+spec:
+  ca:
+    secretName: auditman-issuer-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: auditman
+spec:
+  secretName: auditman-client-tls
+  issuerRef: {name: auditman, kind: Issuer, group: cert-manager.io}
+  uris: ["spiffe://tongmun.com/ns/auditman/sa/auditman"]
+  usages: [digital signature, client auth]
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: auditman-state
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: auditman-evidence
+spec:
+  accessModes: [ReadWriteMany]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: auditman-emergency
+spec:
+  accessModes: [ReadWriteMany]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auditman
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: auditman}
+  ports: [{name: ready, port: 8081, targetPort: ready, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auditman
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: auditman}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: auditman}
+    spec:
+      serviceAccountName: auditman
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: auditman
+          image: registry.invalid/tongmun/auditman@sha256:5b1306c88700f7bd7f976fcab1c391d1316eea7c446c6dc52472b5623e5bc98c
+          imagePullPolicy: Never
+          args: [serve]
+          ports: [{name: ready, containerPort: 8081, protocol: TCP}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          readinessProbe:
+            tcpSocket: {port: ready}
+            periodSeconds: 3
+            timeoutSeconds: 1
+            failureThreshold: 1
+          env:
+            - {name: TONGMUN_CLIENT_URL, value: "wss://msgman.msgman.svc:8443/ws"}
+            - {name: TONGMUN_CLIENT_INSTANCE, value: auditman}
+            - {name: TONGMUN_CLIENT_CA_FILE, value: /trust/ca.crt}
+            - {name: TONGMUN_CLIENT_CERT_FILE, value: /identity/tls.crt}
+            - {name: TONGMUN_CLIENT_KEY_FILE, value: /identity/tls.key}
+            - {name: AUDITMAN_BASELINE, value: /config/baseline.yaml}
+            - {name: AUDITMAN_STATE, value: /state/state.json}
+          volumeMounts:
+            - {name: identity, mountPath: /identity, readOnly: true}
+            - {name: trust, mountPath: /trust, readOnly: true}
+            - {name: baseline, mountPath: /config, readOnly: true}
+            - {name: state, mountPath: /state}
+            - {name: evidence, mountPath: /audit/evidence, readOnly: true}
+            - {name: emergency, mountPath: /audit/emergency}
+      volumes:
+        - name: identity
+          secret:
+            secretName: auditman-client-tls
+            defaultMode: 288
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        - name: trust
+          configMap:
+            name: auditman-msgman-ca
+            items: [{key: ca.crt, path: ca.crt}]
+        - name: baseline
+          configMap:
+            name: auditman-baseline
+            items: [{key: baseline.yaml, path: baseline.yaml}]
+        - name: state
+          persistentVolumeClaim: {claimName: auditman-state}
+        - name: evidence
+          persistentVolumeClaim: {claimName: auditman-evidence, readOnly: true}
+        - name: emergency
+          persistentVolumeClaim: {claimName: auditman-emergency}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auditman
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: auditman}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: msgman}}
+          podSelector: {matchLabels: {app: msgman}}
+      ports: [{port: 8443, protocol: TCP}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]

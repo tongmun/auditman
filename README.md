@@ -2,7 +2,41 @@
 
 웹서비스 파드에서 실제로 일어난 활동을 운영자가 적은 기준과 대조해, 설명되지 않는 활동과 감시가 끊긴 구간을 [MsgMan](../msgman)으로 보고한다. 쿠버토문도 같은 방법으로 감시한다. [통문 SDK](../tongmun/go)로 내부 WSS에 직접 연결한다.
 
-지금은 합성 관측만 받는다. 관찰과 보고만 하며 파드를 멈추거나 격리하지 않는다. 센서를 설치하거나 Falco·Kubernetes 감사 로그를 직접 읽지도 않는다.
+감사맨은 관찰과 보고만 하며 파드를 멈추거나 격리하지 않는다. 센서를 설치하거나 Falco·Kubernetes 감사 로그를 직접 읽지 않는다. 기본값은 합성 시험이며 `observe`는 합성 입력만 처리한다. 비공개 설치판은 `serve`에서 실제 관측을 분리해 처리한다.
+
+## 비공개 설치판의 준비 조건
+
+**현재 실센서와 독립 원장 공급자가 연결되지 않아 비공개 설치판은 NotReady다.** 실관측 입력과 설치 확인 경로는 합성 자료로 검증했다. 운영 배포나 실제 긴급 알림 전송은 하지 않았다.
+
+- `msgman_audit.live: true`일 때만 실제 관측과 실제 증거 요약을 요구한다. 관측과 다섯 증거 파일 모두 `synthetic: false`를 명시해야 한다. 표시는 자료의 진위를 증명하지 못한다. 발행 주체의 mTLS 신원과 주제 권한, 원장별 독립 파일 쓰기 권한을 별도로 보장해야 한다. 합성 상태 파일은 실관측 모드에서 재사용할 수 없다.
+- 실센서 발행자, 감시 대상 서비스와 허용 동작, 운영자 인수 주체를 설치 환경에 맞춰 지정한다. MsgMan은 메시지를 중계하며 센서 역할을 맡지 않는다. 증거 폴더에 발행자·승인자·수신자·점검자·운영자의 최신 요약을 공급해야 한다.
+- 내부 MsgMan 등록, 실제 관측과 승인된 수신자의 인수 대조, 상태 저장과 독립 인계가 준비된 경우에만 준비 검사에 성공해야 한다. 생존 신호, 검증 Job 자체의 요청, 합성 자료, 단순한 프로세스 실행만으로는 준비를 인정하지 않는다.
+- `verify-bootstrap`은 MsgMan에서 `audit.observed`를 `auditman`에 지정 발행한다. 감사맨은 준비 조건이 충족될 때만 원요청을 참조하는 `audit.incident` 회신으로 결과를 알린다. 운영자의 사건 인수와 검증 Job의 설치 확인은 별개다.
+- Kubernetes 리소스와 오프라인 이미지가 있어도 인증서 발급, MsgMan 주제 승인, 독립 볼륨 연결, 실제 센서·원장 공급과 운영자 인계 확인이 남는다. 저장형 XSS 감사는 꺼 둔다.
+
+내부 준비 검사는 TCP 8081을 쓴다. MsgMan에 등록한 뒤 감시하는 각 서비스에서 허용된 동작을 확인하고, 최근 발행의 기대 대상 중 철회되지 않은 수신자의 인수를 독립 대조해야 한다. 서비스별 `silence`와 원장의 `grace` 이내로 관측이 갱신되어야 한다. 감시 공백, 미정산 전달 이상, 미발송 보고, 저장 또는 인계 실패가 있으면 준비 상태를 내린다. TCP 검사에서 업무 데이터를 보내지 않는다.
+
+실관측의 `probe.json`에는 다음 여섯 필드만 가진 행 하나가 필요하다. `down`은 거짓이고 나머지는 모두 참이어야 한다. 독립 점검자가 같은 기준 시각에 관리자 인증, GateMan 방어 활성화, FrontMan의 `/api/front/home` 200과 `decisionStatus=connected`, TRMan의 `/api/trman/catalog` 200을 확인한 결과다. 감사맨이 관리자 계정으로 직접 요청하지 않는다.
+
+```json
+{"down":false,"front_home_200":true,"decision_connected":true,"trman_catalog_200":true,"gateman_enforcing":true,"admin_authenticated":true}
+```
+
+`verify-bootstrap`은 무작위 소문자 16진수 32자리 ID로 20초 이내에 `audit.observed` 명령을 보낸다. `recipient`와 `subject`는 `auditman`이고 내용은 `{"synthetic":false,"source":"runtime","service":"auditman","action":"heartbeat"}`이다. 성공할 때만 `reply_to`로 원요청을 지정해 `{"synthetic":false,"status":"ready","message":"요청 ID"}`를 돌려준다. 별도 운영자 보고와 식별자를 섞지 않는다.
+
+## 비공개 설치 입력
+
+[Kustomize 명세](k8s/kustomization.yaml)는 `auditman` 네임스페이스에서 비루트 단일 파드를 사용한다. 오프라인 설치 묶음에는 `auditman/k8s/init.json`과 Linux amd64용 `auditman/oci`가 들어간다. 배포 전에 대상 노드에서 고정 다이제스트에 맞는 이미지를 사용할 수 있어야 한다. 외부 레지스트리에서 가져오지 않는다.
+
+| 운영자가 준비할 항목 | 용도 |
+|---|---|
+| Secret `auditman-issuer-ca`, ConfigMap `auditman-msgman-ca`의 `ca.crt` | 네임스페이스 Issuer와 서버 신뢰 근거. cert-manager가 `auditman-client-tls` 발급 |
+| MsgMan 승인 | `spiffe://tongmun.com/ns/auditman/sa/auditman`과 인스턴스 `auditman` 연결. 검증 Job에도 발행과 회신 구독 권한 필요 |
+| ConfigMap `auditman-baseline`의 `baseline.yaml` | 실제 감시 대상·발행자·기준·운영자와 `msgman_audit.live: true` 지정. 이 파일이 없으면 컨테이너가 시작되지 않는다 |
+| PVC `auditman-state` | 단일 기록자의 상태 파일. `ReadWriteOnce` |
+| PVC `auditman-evidence`, `auditman-emergency` | `ReadWriteMany` 지원 스토리지 필요. 각각 `/audit/evidence` 읽기 전용, `/audit/emergency` 인계 기록용 |
+
+입력 파일과 그 폴더에 감사맨이 쓸 수 있으면 실관측으로 인정하지 않는다. 마운트 경로와 원장별 권한은 배포 관리자가 격리해야 한다. 각 파일의 표시는 서명이 아니며, 감사맨은 원격 증거 생산자의 진술을 독립 확인하지 못한다. 점검자와 생산자의 신뢰가 갖춰지기 전에는 실감사를 검증했다고 볼 수 없다.
 
 ## 명령
 
@@ -49,7 +83,7 @@ msgman_audit:
 
 ### 합성 증거 파일
 
-`evidence_dir`의 다섯 파일은 UTF-8 JSON 일반 파일이며 각각 최대 1 MiB다. 공통 형식은 `{"synthetic":true,"at":"2026-12-25T03:00:00Z","rows":[]}`이다. 실제 시험에서는 다섯 파일에 같은 최신 기준 시각을 쓴다. 시각은 시간대가 있는 RFC 3339다. 원장별로 완성한 파일을 한 번에 교체한다. 수집 기준 시각이 서로 다르거나 미래·과거 역행·유예 초과·파일 누락·형식 오류가 있으면 감시 공백을 기록한다. 배열은 빈 값도 `[]`로 쓴다. 모르는 필드와 중복 키는 허용하지 않는다.
+`evidence_dir`의 다섯 파일은 UTF-8 JSON 일반 파일이며 각각 최대 1 MiB다. 합성 형식은 `{"synthetic":true,"at":"2026-12-25T03:00:00Z","rows":[]}`이다. 실관측은 별도 경로에서 같은 요약 형식에 `synthetic: false`를 사용한다. 다섯 파일에 같은 최신 기준 시각을 쓴다. 시각은 시간대가 있는 RFC 3339다. 원장별로 완성한 파일을 한 번에 교체한다. 수집 기준 시각이 서로 다르거나 미래·과거 역행·유예 초과·파일 누락·형식 오류가 있으면 감시 공백을 기록한다. 배열은 빈 값도 `[]`로 쓴다. 모르는 필드와 중복 키는 허용하지 않는다.
 
 | 파일 | `rows` 한 항목의 필수 필드 |
 |---|---|
@@ -134,7 +168,7 @@ approvals:
 - 보고가 MsgMan에 접수된 뒤에만 관측을 `ack`한다. 도중에 끊기면 MsgMan이 관측을 다시 배달하고, 이미 보고한 근거는 다시 보고하지 않는다. 메시지 ID가 달라도 내용, 근거 번호, 시각이 같으면 같은 근거다. 근거는 7일 동안 기억한다.
 - 공백은 관측이 오지 않아도 타이머로 찾는다. MsgMan과 끊긴 동안의 공백은 상태 파일에 적었다가 접속하면 보낸다. AuditMan 자신이 꺼져 있던 구간도 다음 관측에서 드러난다. 받은 시각이 아니라 관측한 시각으로 재므로 밀린 옛 관측은 공백을 닫지 않는다.
 - AuditMan이 멈춰 있는 동안에는 아무 보고도 나가지 않는다. AuditMan이 살아 있는지는 밖에서 따로 보아야 한다.
-- 현재 상태 파일은 합성 시험용이다. 상태를 잃으면 공백과 중복 기록도 잃는다. 근거 건수 상한이 없고 저장할 때 전체를 다시 쓰므로 다량의 관측을 받기 전 보관 비용을 검증해야 한다. 서비스마다 배포 기준 한 버전을 지정하며 교체 중 다른 버전은 확인 불가로 남긴다.
+- 상태 파일은 단일 기록자만 사용한다. 상태를 잃으면 공백과 중복 기록도 잃는다. 근거 건수 상한이 없고 저장할 때 전체를 다시 쓰므로 다량의 관측을 받기 전 보관 비용을 검증해야 한다. 서비스마다 배포 기준 한 버전을 지정하며 교체 중 다른 버전은 확인 불가로 남긴다.
 
 [관측](yongol/cli/services/policy/Observation.md), [승인한 배포](yongol/cli/services/policy/Approval.md), [감시 공백](yongol/cli/services/policy/Coverage.md), [무결성](yongol/cli/services/policy/Integrity.md) 판정은 Tangdown 정책이 맡는다.
 

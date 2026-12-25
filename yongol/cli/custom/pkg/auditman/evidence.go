@@ -12,11 +12,14 @@ import (
 )
 
 type auditConfig struct {
+	Live         bool          `yaml:"live"`
 	Operator     string        `yaml:"operator"`
 	EvidenceDir  string        `yaml:"evidence_dir"`
 	Grace        time.Duration `yaml:"grace"`
 	EmergencyDir string        `yaml:"emergency_dir"`
 }
+
+func (b *baseline) live() bool { return b.Audit != nil && b.Audit.Live }
 
 func (c auditConfig) valid() bool {
 	if !identifier(c.Operator) || c.Grace < time.Second {
@@ -34,7 +37,7 @@ func (c auditConfig) valid() bool {
 }
 
 // 역할별 증거 파일은 MsgMan에 쓰기 권한이 없는 별도 저장소에서 읽는다.
-// 모든 필드가 명시된 합성 요약만 허용한다. 오류에 파일 내용이나 경로를 담지 않는다.
+// 모든 필드가 명시된 요약만 허용한다. 오류에 파일 내용이나 경로를 담지 않는다.
 type evidenceFile[T any] struct {
 	Synthetic bool   `json:"synthetic"`
 	At        string `json:"at"`
@@ -59,6 +62,14 @@ type receipt struct {
 type probe struct {
 	Down bool `json:"down"`
 }
+type liveProbe struct {
+	Down     bool `json:"down"`
+	Front    bool `json:"front_home_200"`
+	Decision bool `json:"decision_connected"`
+	Catalog  bool `json:"trman_catalog_200"`
+	Gate     bool `json:"gateman_enforcing"`
+	Admin    bool `json:"admin_authenticated"`
+}
 type confirmation struct {
 	Incident string `json:"incident"`
 	Report   string `json:"report"`
@@ -69,19 +80,22 @@ type confirmation struct {
 
 var opaqueID = regexp.MustCompile("^[a-f0-9]{32}$")
 
-func readEvidence[T any](dir, name string, doc *evidenceFile[T]) (time.Time, error) {
+func readEvidence[T any](cfg auditConfig, name string, doc *evidenceFile[T]) (time.Time, error) {
 	const limit = 1 << 20
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if cfg.Live && (syscall.Access(cfg.EvidenceDir, 2) == nil || syscall.Access(filepath.Join(cfg.EvidenceDir, name), 2) == nil) {
+		return time.Time{}, errInput
+	}
+	f, err := os.OpenFile(filepath.Join(cfg.EvidenceDir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return time.Time{}, errInput
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit || cfg.Live && info.Mode().Perm()&0002 != 0 {
 		return time.Time{}, errInput
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || len(data) > limit || !utf8.Valid(data) || !decodeExact(data, doc) || !doc.Synthetic || doc.Rows == nil {
+	if err != nil || len(data) > limit || !utf8.Valid(data) || !decodeExact(data, doc) || doc.Synthetic == cfg.Live || doc.Rows == nil {
 		return time.Time{}, errInput
 	}
 	at, err := time.Parse(time.RFC3339Nano, doc.At)
@@ -119,26 +133,25 @@ func (c auditConfig) snapshot() (evidenceSnapshot, error) {
 	var publishers evidenceFile[acceptance]
 	var authority evidenceFile[audience]
 	var receivers evidenceFile[receipt]
-	var probes evidenceFile[probe]
 	var operators evidenceFile[confirmation]
 	var invalid evidenceSnapshot
-	at, err := readEvidence(c.EvidenceDir, "probe.json", &probes)
-	if err != nil || len(probes.Rows) != 1 {
+	at, down, proven, err := c.checkProbe()
+	if err != nil {
 		return invalid, errInput
 	}
-	if t, e := readEvidence(c.EvidenceDir, "publisher.json", &publishers); e != nil || !t.Equal(at) {
+	if t, e := readEvidence(c, "publisher.json", &publishers); e != nil || !t.Equal(at) {
 		return invalid, errInput
 	}
-	if t, e := readEvidence(c.EvidenceDir, "authority.json", &authority); e != nil || !t.Equal(at) {
+	if t, e := readEvidence(c, "authority.json", &authority); e != nil || !t.Equal(at) {
 		return invalid, errInput
 	}
-	if t, e := readEvidence(c.EvidenceDir, "receiver.json", &receivers); e != nil || !t.Equal(at) {
+	if t, e := readEvidence(c, "receiver.json", &receivers); e != nil || !t.Equal(at) {
 		return invalid, errInput
 	}
-	if t, e := readEvidence(c.EvidenceDir, "operator.json", &operators); e != nil || !t.Equal(at) {
+	if t, e := readEvidence(c, "operator.json", &operators); e != nil || !t.Equal(at) {
 		return invalid, errInput
 	}
-	s := evidenceSnapshot{at: at, down: probes.Rows[0].Down, messages: map[string]auditSummary{}}
+	s := evidenceSnapshot{at: at, down: down, proven: proven, messages: map[string]auditSummary{}}
 	for _, r := range publishers.Rows {
 		when, e := time.Parse(time.RFC3339Nano, r.Accepted)
 		if e != nil || when.IsZero() || when.After(at) || !opaqueID.MatchString(r.Key) || !s.messages[r.Key].acceptedAt.IsZero() {
@@ -202,4 +215,22 @@ func (c auditConfig) snapshot() (evidenceSnapshot, error) {
 		s.confirmations = append(s.confirmations, operatorConfirmation{incident: r.Incident, operator: r.Operator, report: r.Report, at: when, taken: r.Step == "taken", resolved: r.Step == "resolved"})
 	}
 	return s, nil
+}
+
+func (c auditConfig) checkProbe() (time.Time, bool, bool, error) {
+	if !c.Live {
+		var doc evidenceFile[probe]
+		at, err := readEvidence(c, "probe.json", &doc)
+		if err != nil || len(doc.Rows) != 1 {
+			return time.Time{}, false, false, errInput
+		}
+		return at, doc.Rows[0].Down, false, nil
+	}
+	var doc evidenceFile[liveProbe]
+	at, err := readEvidence(c, "probe.json", &doc)
+	if err != nil || len(doc.Rows) != 1 {
+		return time.Time{}, false, false, errInput
+	}
+	p := doc.Rows[0]
+	return at, p.Down, p.Front && p.Decision && p.Catalog && p.Gate && p.Admin, nil
 }

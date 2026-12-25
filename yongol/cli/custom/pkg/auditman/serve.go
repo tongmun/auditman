@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -48,6 +49,7 @@ func Serve(c tm.Context, _ tm.Backing) error {
 }
 
 type server struct {
+	ready   net.Listener
 	monitor *monitor
 	client  *tongmun.Client
 	log     *log.Logger
@@ -70,6 +72,7 @@ func (s *server) run(ctx context.Context) {
 }
 
 func (s *server) hangUp() {
+	s.stopReady()
 	if s.client != nil {
 		s.client.Close()
 		s.client = nil
@@ -95,6 +98,9 @@ func (s *server) step(ctx context.Context) error {
 	if err := s.flush(ctx); err != nil {
 		return err
 	}
+	if err := s.updateReady(":8081"); err != nil {
+		return err
+	}
 	wait, cancel := context.WithTimeout(ctx, tickEvery)
 	msg, err := s.client.Receive(wait)
 	cancel()
@@ -103,6 +109,9 @@ func (s *server) step(ctx context.Context) error {
 	}
 	if err != nil {
 		return fmt.Errorf("관측을 받지 못했습니다: %w", err)
+	}
+	if msg.Publisher == "verify-bootstrap" {
+		return s.verify(ctx, msg)
 	}
 	if err := s.monitor.observe(msg, time.Now()); err != nil {
 		return err

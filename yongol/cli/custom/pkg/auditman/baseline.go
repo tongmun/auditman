@@ -74,7 +74,7 @@ func parseBaseline(data []byte) (*baseline, error) {
 	}
 	seen := map[string]bool{}
 	for i, s := range b.Services {
-		if !s.valid() || seen[s.Name] {
+		if !s.valid() || seen[s.Name] || b.live() && s.StoredXSSEnabled {
 			return nil, fmt.Errorf("%w: services의 %d번째가 올바르지 않습니다", errBaseline, i+1)
 		}
 		seen[s.Name] = true
