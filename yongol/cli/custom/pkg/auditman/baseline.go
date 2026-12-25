@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"time"
@@ -13,8 +14,9 @@ import (
 
 // baseline은 운영자가 적은 감시 대상과 설명의 근거다. 관측에서 온 값은 여기에 더하지 않는다.
 type baseline struct {
-	Services  []service  `yaml:"services"`
-	Approvals []approval `yaml:"approvals"`
+	Audit     *auditConfig `yaml:"msgman_audit"`
+	Services  []service    `yaml:"services"`
+	Approvals []approval   `yaml:"approvals"`
 }
 
 // service는 감시할 서비스 하나다. Publishers에 적은 출처마다 공백을 따로 잰다.
@@ -56,8 +58,16 @@ func parseBaseline(data []byte) (*baseline, error) {
 	var b baseline
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
-	if err := dec.Decode(&b); err != nil {
+	if err := dec.Decode(&b); err != nil || dec.Decode(new(any)) != io.EOF {
 		return nil, fmt.Errorf("%w: YAML 형식이나 항목 이름이 다릅니다", errBaseline)
+	}
+	// 빈 설정 블록이나 null이 지정 보고를 전역 보고로 바꾸지 않게 한다.
+	var fields map[string]yaml.Node
+	if yaml.Unmarshal(data, &fields) != nil {
+		return nil, errBaseline
+	}
+	if _, ok := fields["msgman_audit"]; ok && (b.Audit == nil || !b.Audit.valid()) {
+		return nil, errBaseline
 	}
 	if len(b.Services) == 0 {
 		return nil, fmt.Errorf("%w: 감시할 서비스가 없습니다", errBaseline)

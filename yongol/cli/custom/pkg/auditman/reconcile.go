@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// 독립 관측은 MsgMan이나 공용 DB를 경유하지 않는다. 현재 합성 시험에서만 공급자를 주입한다.
+// 독립 관측은 MsgMan이나 공용 DB를 경유하지 않는다.
 type witness struct {
 	operator, emergencyDir string
 	grace                  time.Duration
@@ -25,6 +25,7 @@ type evidenceSnapshot struct {
 }
 
 type operatorConfirmation struct {
+	at                         time.Time
 	incident, operator, report string
 	taken, resolved            bool
 }
@@ -35,12 +36,16 @@ func (m *monitor) inspectWitness(now time.Time) error {
 	}
 	w := m.witness
 	s, err := w.read()
-	fresh := err == nil && !s.at.IsZero() && !s.at.After(now) && now.Sub(s.at) <= w.grace
+	fresh := err == nil && !s.at.IsZero() && !s.at.After(now) && !s.at.Before(m.state.Watermark) && now.Sub(s.at) <= w.grace
 	if err := m.reconcile(digest("independent", "collection"), "evidence_gap", fresh, now); err != nil {
 		return err
 	}
 	if !fresh {
 		return nil
+	}
+	if s.at.After(m.state.Watermark) {
+		m.state.Watermark = s.at
+		m.dirty = true
 	}
 	if err := m.reconcile(digest("independent", "probe"), "outage", !s.down, now); err != nil {
 		return err
@@ -51,7 +56,22 @@ func (m *monitor) inspectWitness(now time.Time) error {
 		}
 	}
 	for _, c := range s.confirmations {
+		h := m.state.Cases[c.incident]
+		if h == nil {
+			continue
+		}
+		ready := h.AcceptedAt
+		if ready.IsZero() || !h.HandedAt.IsZero() && h.HandedAt.Before(ready) {
+			ready = h.HandedAt
+		}
+		if ready.IsZero() || !c.at.After(ready) || c.at.After(now) || c.resolved && !c.at.After(h.TakenAt) {
+			continue
+		}
+		before := h.Taken
 		m.confirmCase(c.incident, c.operator, c.report, c.taken, c.resolved)
+		if !before && h.Taken {
+			h.TakenAt = c.at
+		}
 	}
 	return nil
 }
@@ -62,7 +82,11 @@ func (m *monitor) emergency(dir string) error {
 		if len(id) != 32 || h == nil || filepath.Base(id) != id {
 			return errState
 		}
-		data, err := json.Marshal(h)
+		copy := *h
+		if copy.HandedAt.IsZero() {
+			copy.HandedAt = time.Now().UTC()
+		}
+		data, err := json.Marshal(copy)
 		if err != nil {
 			return errState
 		}
@@ -76,6 +100,10 @@ func (m *monitor) emergency(dir string) error {
 		}
 		if err := writeSnapshot(path, data); err != nil {
 			return err
+		}
+		if h.HandedAt.IsZero() {
+			h.HandedAt = copy.HandedAt
+			m.dirty = true
 		}
 	}
 	return nil
@@ -177,7 +205,7 @@ func (m *monitor) compareRecipient(message, recipient string, facts deliveryFact
 // 접수, 운영자 인수, 해결은 각각 다른 증거다. 과거 보고나 다른 운영자의 확인은 쓰지 않는다.
 func (m *monitor) confirmCase(incident, operator, reportID string, taken, resolved bool) {
 	h := m.state.Cases[incident]
-	if h == nil || h.Operator != operator || h.Report != reportID || h.Resolved || !h.Accepted {
+	if h == nil || h.Operator != operator || h.Report != reportID || h.Resolved || (!h.Accepted && h.HandedAt.IsZero()) {
 		return
 	}
 	if taken {

@@ -24,6 +24,7 @@ const retention = 7 * 24 * time.Hour
 
 // state는 다시 시작해도 이어 가는 기록이다. 관측의 원문은 두지 않는다.
 type state struct {
+	Watermark time.Time            `json:"watermark"`
 	Episodes  map[string]string    `json:"episodes,omitempty"` // 대조 대상별로 아직 복구를 확인하지 못한 사건
 	Cases     map[string]*handoff  `json:"cases,omitempty"`    // 사건별 지정 보고, 접수와 운영자 인수·해결은 별도다.
 	Started   map[string]time.Time `json:"started"`            // 첫 관측 이전에도 재시작을 넘어 무수신 시간을 잰다.
@@ -51,14 +52,17 @@ type outbound struct {
 
 // handoff는 최근 보고를 인수해야 할 운영자를 고정한다. 새 근거는 다시 인수받는다.
 type handoff struct {
-	Reason   string    `json:"reason"`
-	Status   string    `json:"status"`
-	Operator string    `json:"operator"`
-	Report   string    `json:"report"`
-	Opened   time.Time `json:"opened"`
-	Accepted bool      `json:"accepted"`
-	Taken    bool      `json:"taken"`
-	Resolved bool      `json:"resolved"`
+	HandedAt   time.Time `json:"handed_at"`
+	AcceptedAt time.Time `json:"accepted_at"`
+	TakenAt    time.Time `json:"taken_at"`
+	Reason     string    `json:"reason"`
+	Status     string    `json:"status"`
+	Operator   string    `json:"operator"`
+	Report     string    `json:"report"`
+	Opened     time.Time `json:"opened"`
+	Accepted   bool      `json:"accepted"`
+	Taken      bool      `json:"taken"`
+	Resolved   bool      `json:"resolved"`
 }
 
 // report는 audit.incident의 payload다. 바뀐 대상의 이름은 싣지 않는다. 근거 번호로 센서에서 찾는다.
@@ -95,6 +99,12 @@ type monitor struct {
 }
 
 func openMonitor(path string, b *baseline) (*monitor, error) {
+	if cfg := b.Audit; cfg != nil {
+		absolute, err := filepath.Abs(path)
+		if err != nil || covers(cfg.EvidenceDir, absolute) || covers(cfg.EmergencyDir, absolute) {
+			return nil, errState
+		}
+	}
 	m := &monitor{path: path, base: b, dirty: true}
 	data, err := os.ReadFile(path)
 	if err == nil {
@@ -124,6 +134,21 @@ func openMonitor(path string, b *baseline) (*monitor, error) {
 	if m.state.Incidents == nil {
 		m.state.Incidents = map[string]*incident{}
 	}
+	if cfg := b.Audit; cfg != nil {
+		m.operator = cfg.Operator
+		m.witness = &witness{operator: cfg.Operator, emergencyDir: cfg.EmergencyDir, grace: cfg.Grace, read: cfg.read}
+	}
+	// 발행 당시 경로와 지정 수신자를 보존한다. 미접수 전역 보고를 조용히 재발행하지 않는다.
+	for _, o := range m.state.Outbox {
+		if m.operator != "" && (o.Case == "" || o.Operator != m.operator) {
+			return nil, errState
+		}
+	}
+	for _, h := range m.state.Cases {
+		if h == nil || m.operator != "" && !h.Resolved && h.Operator != m.operator {
+			return nil, errState
+		}
+	}
 	return m, m.save()
 }
 
@@ -139,6 +164,9 @@ func (m *monitor) save() error {
 		} else {
 			m.needEmergency = false
 		}
+	}
+	if err == nil && m.dirty {
+		return m.checkpoint()
 	}
 	return err
 }
@@ -357,6 +385,7 @@ func (m *monitor) sent() {
 	o := m.state.Outbox[0]
 	if h := m.state.Cases[o.Case]; h != nil && h.Report == o.ID {
 		h.Accepted = true
+		h.AcceptedAt = time.Now().UTC()
 	}
 	m.state.Outbox = slices.Delete(m.state.Outbox, 0, 1)
 	m.dirty = true

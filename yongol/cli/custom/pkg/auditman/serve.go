@@ -37,6 +37,11 @@ func Serve(c tm.Context, _ tm.Backing) error {
 	if err != nil {
 		return err
 	}
+	for _, h := range m.state.Cases {
+		if !h.Resolved && m.operator == "" {
+			return errState
+		}
+	}
 	s := &server{monitor: m, log: log.New(os.Stderr, "auditman: ", log.LstdFlags)}
 	s.run(ctx)
 	return nil
