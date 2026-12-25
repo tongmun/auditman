@@ -60,7 +60,9 @@ metadata:
 spec:
   type: ClusterIP
   selector: {app.kubernetes.io/name: auditman}
-  ports: [{name: ready, port: 8081, targetPort: ready, protocol: TCP}]
+  ports:
+    - {name: ready, port: 8081, targetPort: ready, protocol: TCP}
+    - {name: commands, port: 8080, targetPort: commands, protocol: TCP}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -89,7 +91,9 @@ spec:
           image: registry.invalid/tongmun/auditman@sha256:5b1306c88700f7bd7f976fcab1c391d1316eea7c446c6dc52472b5623e5bc98c
           imagePullPolicy: Never
           args: [serve]
-          ports: [{name: ready, containerPort: 8081, protocol: TCP}]
+          ports:
+            - {name: ready, containerPort: 8081, protocol: TCP}
+            - {name: commands, containerPort: 8080, protocol: TCP}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -147,7 +151,11 @@ metadata:
 spec:
   podSelector: {matchLabels: {app.kubernetes.io/name: auditman}}
   policyTypes: [Ingress, Egress]
-  ingress: []
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: tongmun}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: tongmun}}
+      ports: [{port: 8080, protocol: TCP}]
   egress:
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: msgman}}

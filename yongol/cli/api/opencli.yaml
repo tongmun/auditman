@@ -2,7 +2,7 @@ opencliVersion: 1.0.0-alpha.16
 info:
   title: AuditMan
   summary: 파드의 합성 관측을 기준과 대조해 침해 징후와 감시 공백을 보고한다.
-  version: 0.1.0
+  version: 0.0.1
   binary: auditman
 commands:
   "auditman serve":

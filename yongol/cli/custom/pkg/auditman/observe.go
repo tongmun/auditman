@@ -11,8 +11,11 @@ import (
 
 // Funcs는 Tangdown에서 부르는 함수 목록이다.
 var Funcs = tm.Registry{
-	"Serve":   {Fn: Serve},
-	"Observe": {Fn: Observe, Usage: "in:\n  input: string\nout:\n  judgment: string\n"},
+	"Open":       {Fn: Open},
+	"Close":      {Fn: Close},
+	"CommandSet": {Fn: CommandSet, Usage: "in: {email: string, trace: string}\nout: {service: string, commands: any}\n"},
+	"ReadStatus": {Fn: ReadStatus, Usage: "in: {email: string, trace: string, service: string}\nout: {service: string, observed-at: string, count: int64, last: any, gap: bool}\n"},
+	"Observe":    {Fn: Observe, Usage: "in:\n  input: string\nout:\n  judgment: string\n"},
 }
 
 // Observe는 합성 관측 한 건을 판정한다. MsgMan에 연결하지 않고 저장하지 않는다.
@@ -37,7 +40,7 @@ func Observe(c tm.Context, b tm.Backing) error {
 	if err != nil {
 		return err
 	}
-	if base.live() {
+	if base.live() || base.Bootstrap {
 		return errInput
 	}
 	_, judged, err := assess(base, tongmun.Message{

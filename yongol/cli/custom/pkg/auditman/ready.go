@@ -57,6 +57,10 @@ func (s *server) updateReady(address string) error {
 		s.stopReady()
 		return nil
 	}
+	return s.listenProbe(address)
+}
+
+func (s *server) listenProbe(address string) error {
 	if s.ready != nil {
 		return nil
 	}
@@ -102,6 +106,9 @@ func (s *server) verify(ctx context.Context, msg tongmun.Message) error {
 		ManagePage bool   `json:"roleman_manage_page_200"`
 		ReadState  bool   `json:"roleman_read_state_200"`
 	}{Synthetic: false, Status: "ready", Message: msg.ID, ManagePage: true, ReadState: true})
+	return s.replyVerification(limited, msg, data)
+}
+func (s *server) replyVerification(limited context.Context, msg tongmun.Message, data []byte) error {
 	reply := tongmun.Message{Topic: topicIncident, ID: "auditman-" + digest(msg.Publisher, msg.ID), Kind: "report",
 		OccurredAt: msg.OccurredAt, Subject: "auditman", Payload: data,
 		ReplyTo: &tongmun.MessageRef{Publisher: msg.Publisher, ID: msg.ID}}
@@ -112,6 +119,9 @@ func (s *server) verify(ctx context.Context, msg tongmun.Message) error {
 }
 
 func validVerification(msg tongmun.Message, now time.Time) bool {
+	return validAction(msg, now, actionHeartbeat)
+}
+func validAction(msg tongmun.Message, now time.Time, action string) bool {
 	if msg.Publisher != "verify-bootstrap" || !opaqueID.MatchString(msg.ID) || msg.Kind != "command" || msg.Topic != topicObserved ||
 		msg.Subject != "auditman" || msg.Recipient == nil || *msg.Recipient != "auditman" || msg.ReplyTo != nil ||
 		msg.OccurredAt.After(now.Add(time.Second)) || now.Sub(msg.OccurredAt) > 20*time.Second {
@@ -123,5 +133,5 @@ func validVerification(msg tongmun.Message, now time.Time) bool {
 		Service   string `json:"service"`
 		Action    string `json:"action"`
 	}
-	return decodeExact(msg.Payload, &request) && !request.Synthetic && request.Source == sourceRuntime && request.Service == "auditman" && request.Action == actionHeartbeat
+	return decodeExact(msg.Payload, &request) && !request.Synthetic && request.Source == sourceRuntime && request.Service == "auditman" && request.Action == action
 }

@@ -11,3 +11,15 @@ features:
         path: auditman observe
         desc: 합성 관측 한 건을 MsgMan에 연결하지 않고 판정한다.
         public: true
+  - id: web
+    name: 감사 조회
+    desc: 통문을 통해 허가된 로그 집계만 읽는다.
+    ops:
+      - op: CommandSet
+        path: GET /api/auditman/commands
+        desc: 감사맨이 제공하는 조회 명령을 나열한다.
+        public: true
+      - op: ReadStatus
+        path: GET /api/auditman/commands/status
+        desc: 서비스의 비식별 로그 집계를 읽는다.
+        public: true

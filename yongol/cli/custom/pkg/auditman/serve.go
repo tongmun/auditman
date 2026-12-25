@@ -9,8 +9,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	tm "github.com/tangine/tangine/go/pkg/tangine"
@@ -26,31 +24,44 @@ const (
 
 // Serve는 관측을 계속 받아 판정하고 보고한다. MsgMan에 닿지 않아도 떠서 공백을 재고, 닿으면 밀린 보고를 보낸다.
 func Serve(c tm.Context, _ tm.Backing) error {
-	// Kubernetes는 파드를 내릴 때 SIGTERM을 보낸다.
-	ctx, cancel := signal.NotifyContext(tm.GoContext(c), syscall.SIGTERM)
-	defer cancel()
+	s, err := openAudit()
+	if err != nil {
+		return err
+	}
+	s.listen(tm.GoContext(c))
+	return nil
+}
+
+func openAudit() (*server, error) {
 	path := os.Getenv("AUDITMAN_BASELINE")
 	base, err := readBaseline(path)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if base.Bootstrap {
+		return &server{monitor: &monitor{base: base, path: os.Getenv("AUDITMAN_STATE")}, log: log.New(os.Stderr, "auditman: ", 0)}, nil
 	}
 	m, err := openMonitor(os.Getenv("AUDITMAN_STATE"), base)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, h := range m.state.Cases {
 		if !h.Resolved && m.operator == "" {
-			return errState
+			return nil, errState
 		}
 	}
+	return &server{monitor: m, log: log.New(os.Stderr, "auditman: ", 0)}, nil
+}
+
+func (s *server) listen(ctx context.Context) {
+	m := s.monitor
+	base := m.base
 	if base.LogMan != nil {
 		logs := make(chan logSample, 200)
 		m.logs = logs
 		go base.LogMan.follow(ctx, logs, m.state.LogPolicy)
 	}
-	s := &server{monitor: m, log: log.New(os.Stderr, "auditman: ", log.LstdFlags)}
 	s.run(ctx)
-	return nil
 }
 
 type server struct {
@@ -86,6 +97,9 @@ func (s *server) hangUp() {
 
 // step은 공백을 재고, 밀린 보고를 보내고, 관측을 한 건까지 처리한다. 공백은 접속보다 먼저 재므로 끊겨 있어도 찾는다.
 func (s *server) step(ctx context.Context) error {
+	if s.monitor.base.Bootstrap {
+		return s.bootstrapStep(ctx, "/audit/emergency", ":8082")
+	}
 	if err := s.monitor.tick(time.Now()); err != nil {
 		return err
 	}

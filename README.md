@@ -1,12 +1,22 @@
 # AuditMan
 
-![버전 v0.1.0](https://img.shields.io/badge/version-v0.1.0-444444) [![통문 설치판 v0.0.1](https://img.shields.io/badge/tongctl-v0.0.1-222222)](https://github.com/tongmun/tongctl/releases/tag/v0.0.1)
+![버전 v0.0.1](https://img.shields.io/badge/version-v0.0.1-444444) [![통문 설치판 v0.0.1](https://img.shields.io/badge/tongctl-v0.0.1-222222)](https://github.com/tongmun/tongctl/releases/tag/v0.0.1)
 
 웹서비스 파드에서 실제로 일어난 활동을 운영자가 적은 기준과 대조해, 설명되지 않는 활동과 감시가 끊긴 구간을 [MsgMan](../msgman)으로 보고한다. 쿠버토문도 같은 방법으로 감시한다. [통문 SDK](../tongmun/go)로 내부 WSS에 직접 연결한다.
 
 감사맨은 관찰과 보고만 하며 파드를 멈추거나 격리하지 않는다. 센서를 설치하거나 Falco·Kubernetes 감사 로그를 직접 읽지 않는다. 기본값은 합성 시험이며 `observe`는 합성 입력만 처리한다. 비공개 설치판은 `serve`에서 실제 관측을 분리해 처리한다.
 
 ## 비공개 설치판의 준비 조건
+
+### 첫 설치 사전 점검
+
+`init-v2` 묶음은 `auditman-baseline`에 `bootstrap_only: true` 한 항목만 둔다. 이 모드에서는 실측 감시를 시작하지 않는다. MsgMan과 mTLS로 등록하고 상태 볼륨의 `state.json.preflight`와 비상 인계 볼륨의 `.preflight`에 점검 표지를 저장한 뒤 TCP 8082에서 설치 준비 검사를 받는다. 기존 감사 상태 파일이 있으면 사전 점검으로 시작하지 않는다. 첫 설치 묶음의 PVC는 모두 ReadWriteOnce다.
+
+`verify-bootstrap`이 보내는 지정 명령은 아래 실측 요청과 같은 형식에 `action: preflight`를 쓴다. 요청을 확인하고 두 점검 표지를 다시 저장한 경우에만 원요청에 `{"synthetic":false,"status":"preflight","message":"요청 ID"}`로 답한다. 다른 발행자의 관측은 인수하지 않는다. 설치 단계에서는 검증 Job만 관측 발행을 승인한다.
+
+이 결과로는 관리자 인증, 실제 서비스 접근, 독립 원장 인수나 실센서 활동을 증명할 수 없다. TCP 8081과 `status: ready` 응답은 계속 닫혀 있다. 운영 전환 시에는 사전 점검용 기준을 아래 실측 기준으로 교체하고 독립 공급자·감시자와 공유할 저장소 및 권한을 준비한 뒤 실측 준비 검사로 전환해야 한다.
+
+### 실측 확인
 
 **현재 실센서와 독립 원장 공급자가 연결되지 않아 비공개 설치판은 NotReady다.** 실관측 입력과 설치 확인 경로는 합성 자료로 검증했다. 운영 배포나 실제 긴급 알림 전송은 하지 않았다.
 
@@ -58,6 +68,19 @@ MsgMan에서 이 인스턴스에 `audit.observed` 구독과 `audit.incident` 발
 감사맨은 첫 등록과 재접속 때 `subscription_rules: []`를 명시해 자기 인스턴스의 선택 조건을 해제한다. 승인된 `audit.observed` 배달은 생존 신호와 검증 요청, 형식 위반과 미승인 출처의 관측까지 받아야 한다. 발행자와 계약 검증은 수신 후 감사맨이 맡는다. 다른 수신자에게 지정된 메시지나 권한 밖의 주제는 받지 않는다.
 
 `TONGMUN_CLIENT_URL`은 통문 SDK가 읽는 기존 환경변수다. 주소는 내부 MsgMan Service의 `wss://<서비스 DNS>:<포트>/ws`로 지정한다. 클라이언트는 이 주소 하나에 직접 접속한다. 통문이나 GateMan으로 우회하거나 파드별로 연결하지 않는다. 실제 대상 서비스의 신원은 설정한 주소, 신뢰 CA와 서버 인증서 검증에 달려 있다.
+
+## 감사맨 소유 조회 명령
+
+`serve`는 기존 관측 처리와 함께 [OpenAPI 명세](yongol/cli/api/openapi.yaml)의 읽기 전용 명령 두 개를 제공한다. 용골의 통문 인증·인가 명세 생성 지원판으로 생성한 `authz.json`에서 경로와 작업 이름을 확인한다. 통문은 Bearer 신원과 허용 사용자를 확인하고 RoleMan에서 각 작업을 인가한 뒤 프록시한다. 감사맨은 통문이 전달한 단일 이메일과 32자리 소문자 16진수 추적 번호를 검사한다. 이 헤더만으로 통문의 신원을 입증할 수 없으므로 NetworkPolicy를 집행하는 내부망에서 통문 파드에만 TCP 8080 접근을 허용한다. 감사맨 포트를 외부에 직접 공개하지 않는다.
+
+| 작업 | 경로 | 범위 |
+|---|---|---|
+| `CommandSet` | `GET /api/auditman/commands` | `ReadStatus`의 경로, 인자와 결과 형식 |
+| `ReadStatus` | `GET /api/auditman/commands/status?service=frontman` | LogMan 수신 목록에 지정된 서비스 한 개의 저장 집계 |
+
+조회 결과에는 `service`, 조회 시각 `observed_at`, 수신 건수 `count`, 마지막 관측 시각 `last`, 공백 여부 `gap`만 들어간다. 수신 전에는 건수 0, 마지막 시각 `null`, 공백 `true`다. 스트림 공백이 열려 있거나 해당 서비스의 마지막 자료가 1분보다 오래되어도 공백으로 표시한다. LogMan 설정이 없거나 목록에 없는 서비스는 조회할 수 없다. 이 조회는 독립 원장의 인수나 감사맨의 준비 상태를 증명하지 않는다.
+
+현재 설치 명세는 같은 ClusterIP Service에 조회 포트를 둔다. 준비 검사를 통과한 파드가 없으면 통문에서 조회할 수 없다. 이때 조회 실패를 수신 건수 0이나 정상 상태로 기록하지 않는다.
 
 ## 다른 파드 관측과 LogMan 수신
 
