@@ -1,5 +1,7 @@
 # AuditMan
 
+![버전 v0.1.0](https://img.shields.io/badge/version-v0.1.0-444444) [![통문 설치판 v0.0.1](https://img.shields.io/badge/tongctl-v0.0.1-222222)](https://github.com/tongmun/tongctl/releases/tag/v0.0.1)
+
 웹서비스 파드에서 실제로 일어난 활동을 운영자가 적은 기준과 대조해, 설명되지 않는 활동과 감시가 끊긴 구간을 [MsgMan](../msgman)으로 보고한다. 쿠버토문도 같은 방법으로 감시한다. [통문 SDK](../tongmun/go)로 내부 WSS에 직접 연결한다.
 
 감사맨은 관찰과 보고만 하며 파드를 멈추거나 격리하지 않는다. 센서를 설치하거나 Falco·Kubernetes 감사 로그를 직접 읽지 않는다. 기본값은 합성 시험이며 `observe`는 합성 입력만 처리한다. 비공개 설치판은 `serve`에서 실제 관측을 분리해 처리한다.
