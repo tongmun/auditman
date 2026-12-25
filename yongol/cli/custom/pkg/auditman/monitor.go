@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/tongmun/tongmun/go/pkg/tongmun"
@@ -21,11 +24,13 @@ const retention = 7 * 24 * time.Hour
 
 // state는 다시 시작해도 이어 가는 기록이다. 관측의 원문은 두지 않는다.
 type state struct {
-	Started   map[string]time.Time `json:"started"`   // 첫 관측 이전에도 재시작을 넘어 무수신 시간을 잰다.
-	Last      map[string]time.Time `json:"last"`      // 감시 칸 → 마지막 관측 시각
-	Gaps      map[string]time.Time `json:"gaps"`      // 감시 칸 → 열린 공백의 시작
-	Incidents map[string]*incident `json:"incidents"` // 사건의 열쇠(해시) → 사건
-	Outbox    []outbound           `json:"outbox"`    // 통문이 아직 접수하지 않은 보고
+	Episodes  map[string]string    `json:"episodes,omitempty"` // 대조 대상별로 아직 복구를 확인하지 못한 사건
+	Cases     map[string]*handoff  `json:"cases,omitempty"`    // 사건별 지정 보고, 접수와 운영자 인수·해결은 별도다.
+	Started   map[string]time.Time `json:"started"`            // 첫 관측 이전에도 재시작을 넘어 무수신 시간을 잰다.
+	Last      map[string]time.Time `json:"last"`               // 감시 칸 → 마지막 관측 시각
+	Gaps      map[string]time.Time `json:"gaps"`               // 감시 칸 → 열린 공백의 시작
+	Incidents map[string]*incident `json:"incidents"`          // 사건의 열쇠(해시) → 사건
+	Outbox    []outbound           `json:"outbox"`             // 통문이 아직 접수하지 않은 보고
 }
 
 // incident는 이어지는 사건 하나다. Seen은 이미 보고한 근거의 해시와 받은 시각이다.
@@ -36,10 +41,24 @@ type incident struct {
 
 // outbound는 보고 한 건이다. ID가 내용의 해시라서 다시 보내도 통문의 "발행 내용 충돌"이 나지 않는다.
 type outbound struct {
+	Case       string          `json:"case,omitempty"`
+	Operator   string          `json:"operator,omitempty"`
 	ID         string          `json:"id"`
 	Subject    string          `json:"subject"`
 	OccurredAt time.Time       `json:"occurred_at"`
 	Payload    json.RawMessage `json:"payload"`
+}
+
+// handoff는 최근 보고를 인수해야 할 운영자를 고정한다. 새 근거는 다시 인수받는다.
+type handoff struct {
+	Reason   string    `json:"reason"`
+	Status   string    `json:"status"`
+	Operator string    `json:"operator"`
+	Report   string    `json:"report"`
+	Opened   time.Time `json:"opened"`
+	Accepted bool      `json:"accepted"`
+	Taken    bool      `json:"taken"`
+	Resolved bool      `json:"resolved"`
 }
 
 // report는 audit.incident의 payload다. 바뀐 대상의 이름은 싣지 않는다. 근거 번호로 센서에서 찾는다.
@@ -66,10 +85,13 @@ var errState = errors.New("AUDITMAN_STATE의 상태 파일을 읽거나 쓰지 �
 
 // monitor는 관측과 시간의 흐름을 사건으로 바꾼다. 고루틴 하나에서만 쓴다.
 type monitor struct {
-	path  string
-	base  *baseline
-	state state
-	dirty bool
+	needEmergency bool
+	witness       *witness
+	operator      string
+	path          string
+	base          *baseline
+	state         state
+	dirty         bool
 }
 
 func openMonitor(path string, b *baseline) (*monitor, error) {
@@ -87,6 +109,12 @@ func openMonitor(path string, b *baseline) (*monitor, error) {
 	if m.state.Started == nil {
 		m.state.Started = map[string]time.Time{}
 	}
+	if m.state.Cases == nil {
+		m.state.Cases = map[string]*handoff{}
+	}
+	if m.state.Episodes == nil {
+		m.state.Episodes = map[string]string{}
+	}
 	if m.state.Last == nil {
 		m.state.Last = map[string]time.Time{}
 	}
@@ -101,6 +129,21 @@ func openMonitor(path string, b *baseline) (*monitor, error) {
 
 // save는 바뀐 상태를 디스크까지 쓴다. 쓰다 끊겨도 앞의 파일이 남는다.
 func (m *monitor) save() error {
+	if m.dirty {
+		m.needEmergency = true
+	}
+	err := m.checkpoint()
+	if m.witness != nil && m.needEmergency {
+		if m.emergency(m.witness.emergencyDir) != nil {
+			log.Print("감사맨 긴급 인계 실패. 독립 저장소를 확인하십시오.")
+		} else {
+			m.needEmergency = false
+		}
+	}
+	return err
+}
+
+func (m *monitor) checkpoint() error {
 	if !m.dirty {
 		return nil
 	}
@@ -108,16 +151,30 @@ func (m *monitor) save() error {
 	if err != nil {
 		return errState
 	}
-	next := m.path + ".next"
-	f, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err := writeSnapshot(m.path, data); err != nil {
+		return err
+	}
+	m.dirty = false
+	return nil
+}
+
+func writeSnapshot(path string, data []byte) error {
+	next := path + ".next"
+	f, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return errState
 	}
 	_, err = f.Write(data)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil || os.Rename(next, m.path) != nil {
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil || os.Rename(next, path) != nil {
 		return errState
 	}
-	m.dirty = false
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return errState
+	}
+	if err = errors.Join(dir.Sync(), dir.Close()); err != nil {
+		return errState
+	}
 	return nil
 }
 
@@ -125,6 +182,9 @@ func cell(service, source string) string { return service + " " + source }
 
 // tick은 무수신 시간을 넘긴 감시 칸을 찾는다. 메시지가 하나도 오지 않아도 부른다.
 func (m *monitor) tick(now time.Time) error {
+	if err := m.inspectWitness(now); err != nil {
+		return err
+	}
 	m.forget(now)
 	for _, s := range m.base.Services {
 		for _, source := range slices.Sorted(maps.Keys(s.Publishers)) {
@@ -272,15 +332,32 @@ func (m *monitor) send(r report, subject string, at time.Time) error {
 	if err != nil {
 		return errState
 	}
-	m.state.Outbox = append(m.state.Outbox, outbound{
+	o := outbound{
 		ID: "auditman-" + digest(subject, stamp(at), string(payload)), Subject: subject, OccurredAt: at.UTC(), Payload: payload,
-	})
+	}
+	if m.operator != "" {
+		o.Operator, o.Case = m.operator, r.Incident
+		prev := m.state.Cases[o.Case]
+		if prev != nil && prev.Report == o.ID {
+			return nil
+		}
+		reason := r.Reason
+		if reason == "" {
+			reason = r.Kind
+		}
+		m.state.Cases[o.Case] = &handoff{Operator: o.Operator, Report: o.ID, Opened: o.OccurredAt, Reason: reason, Status: r.Status}
+	}
+	m.state.Outbox = append(m.state.Outbox, o)
 	m.dirty = true
 	return nil
 }
 
 // sent는 통문이 접수한 맨 앞의 보고를 뺀다.
 func (m *monitor) sent() {
+	o := m.state.Outbox[0]
+	if h := m.state.Cases[o.Case]; h != nil && h.Report == o.ID {
+		h.Accepted = true
+	}
 	m.state.Outbox = slices.Delete(m.state.Outbox, 0, 1)
 	m.dirty = true
 }

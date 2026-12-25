@@ -122,9 +122,14 @@ func (s *server) flush(ctx context.Context) error {
 	for len(s.monitor.state.Outbox) > 0 {
 		o := s.monitor.state.Outbox[0]
 		limited, cancel := context.WithTimeout(ctx, requestLimit)
-		err := s.client.Publish(limited, tongmun.Message{
+		msg := tongmun.Message{
 			ID: o.ID, Topic: topicIncident, Subject: o.Subject, OccurredAt: o.OccurredAt, Payload: o.Payload,
-		})
+		}
+		if o.Operator != "" || o.Case != "" {
+			msg.Kind = "report"
+			msg.Recipient = &o.Operator
+		}
+		err := s.client.Publish(limited, msg)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("사건을 보고하지 못했습니다: %w", err)

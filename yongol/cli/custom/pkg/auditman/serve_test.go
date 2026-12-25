@@ -327,6 +327,93 @@ func TestServeReportsBeforeAck(t *testing.T) {
 	b.quiet()
 }
 
+func TestOperatorAcceptanceIsNotResolution(t *testing.T) {
+	b := startBus(t, quietBaseline)
+	path := os.Getenv("AUDITMAN_STATE")
+	m := newMonitor(t, path)
+	m.operator = "watch-operator"
+	m.witness = &witness{emergencyDir: filepath.Join(t.TempDir(), "absent")}
+	msg := message("sensor-runtime", "watch-1", noon, activity(fields{"object": "other"}))
+	m.mustObserve(t, msg, noon)
+	if err := m.save(); err != nil {
+		t.Fatal(err)
+	}
+	o := m.state.Outbox[0]
+	c, err := dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	s := &server{monitor: m, client: c}
+	if err := s.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	b.want("publish unexplained open")
+	if !m.needEmergency {
+		t.Fatal("독립 경로 실패 후 재시도 누락")
+	}
+	b.mu.Lock()
+	frame := b.accepted[o.ID]
+	b.mu.Unlock()
+	if frame["recipient"] != "watch-operator" || frame["kind"] != "report" {
+		t.Fatal("지정 보고가 전역으로 바뀜")
+	}
+	restarted := newMonitor(t, path)
+	h := restarted.state.Cases[o.Case]
+	if h == nil || !h.Accepted || h.Taken || h.Resolved || h.Report != o.ID {
+		t.Fatal("운영자 인수 없이 종결 또는 재시작 후 미결 소실")
+	}
+}
+
+func TestWitnessSurvivesBrokerOutage(t *testing.T) {
+	b := startBus(t, quietBaseline)
+	address := os.Getenv("TONGMUN_CLIENT_URL")
+	t.Setenv("TONGMUN_CLIENT_URL", "wss://127.0.0.1:1/ws")
+	stale, down := true, true
+	w := &witness{operator: "operator", emergencyDir: t.TempDir(), grace: time.Minute, read: func() (evidenceSnapshot, error) {
+		at := time.Now().Add(-time.Second)
+		if stale {
+			at = at.Add(-time.Hour)
+		}
+		return evidenceSnapshot{at: at, down: down}, nil
+	}}
+	restart := func() *server {
+		m := newMonitor(t, os.Getenv("AUDITMAN_STATE"))
+		m.witness, m.operator = w, w.operator
+		return &server{monitor: m, log: log.New(io.Discard, "", 0)}
+	}
+	s := restart()
+	if s.step(context.Background()) == nil {
+		t.Fatal("장애 모의 실패")
+	}
+	stale = false
+	if s.step(context.Background()) == nil {
+		t.Fatal("장애 모의 실패")
+	}
+	list, err := os.ReadDir(w.emergencyDir)
+	if err != nil || len(list) != 2 {
+		t.Fatal("중개기 없이 증거 공백과 장애를 독립 기록하지 못했습니다")
+	}
+	s = restart()
+	if s.step(context.Background()) == nil {
+		t.Fatal("장애 모의 실패")
+	}
+	down = false
+	t.Setenv("TONGMUN_CLIENT_URL", address)
+	defer s.hangUp()
+	b.deliver("sensor-runtime", "heartbeat-1", time.Now(), heartbeat("web-demo", "runtime"))
+	if err := s.step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	b.want("publish msgman open", "publish msgman recovered", "publish msgman open", "publish msgman recovered", "ack heartbeat-1")
+	b.quiet()
+	for _, h := range s.monitor.state.Cases {
+		if !h.Accepted || h.Resolved || h.Taken {
+			t.Fatal("보고 접수와 인수 혼동")
+		}
+	}
+}
+
 // 관측이 하나도 오지 않아도 타이머가 공백을 보고한다.
 func TestServeDetectsSilence(t *testing.T) {
 	b := startBus(t, strings.Replace(quietBaseline, "1h", "2s", 1))

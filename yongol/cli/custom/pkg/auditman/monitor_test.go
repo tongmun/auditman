@@ -272,7 +272,9 @@ func (m *monitor) drain(t *testing.T) []report {
 		}
 		got = append(got, r)
 	}
-	m.state.Outbox = nil
+	for len(m.state.Outbox) > 0 {
+		m.sent()
+	}
 	return got
 }
 
