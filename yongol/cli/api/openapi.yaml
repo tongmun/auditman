@@ -5,6 +5,26 @@ info:
 tags:
   - name: web
 paths:
+  /auditman/:
+    get:
+      operationId: AuditPage
+      tags: [web]
+      summary: 로컬 통문 전용 감사 현황
+      security: []
+      parameters:
+        - {name: X-Tongmun-Email, in: header, required: true, schema: {type: string}}
+        - {name: X-Tongmun-Trace-Id, in: header, required: true, schema: {type: string}}
+        - {name: X-Tongmun-Local-Origin, in: header, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: 감사 현황
+          content:
+            text/html:
+              schema: {type: string}
+        "400": {$ref: '#/components/responses/Error'}
+        "401": {$ref: '#/components/responses/Error'}
+        "403": {$ref: '#/components/responses/Error'}
+        "503": {$ref: '#/components/responses/Error'}
   /api/auditman/commands:
     get:
       operationId: CommandSet

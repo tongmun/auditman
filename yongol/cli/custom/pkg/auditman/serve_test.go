@@ -142,7 +142,7 @@ func TestPrivateReadiness(t *testing.T) {
 	if !s.healthy(time.Now()) || s.healthy(now.Add(2*time.Hour)) {
 		t.Fatal("증거 신선도 확인 실패")
 	}
-	if err := s.updateReady("127.0.0.1:0"); err != nil || s.ready == nil {
+	if err := s.updateReady("127.0.0.1:0"); err != nil || s.ready == nil || !s.probeOpen.Load() {
 		t.Fatal("준비 검사 열기 실패")
 	}
 	conn, err := net.DialTimeout("tcp", s.ready.Addr().String(), time.Second)
@@ -172,7 +172,7 @@ func TestPrivateReadiness(t *testing.T) {
 		rejected := fmt.Sprintf("%032x", i+1)
 		verify(rejected)
 		b.want("ack " + rejected)
-		if s.ready != nil || s.healthy(time.Now()) {
+		if s.ready != nil || s.probeOpen.Load() || s.healthy(time.Now()) {
 			t.Fatalf("%s 실패 뒤 준비 상태 유지", key)
 		}
 		proof[key] = true
@@ -187,7 +187,7 @@ func TestPrivateReadiness(t *testing.T) {
 		t.Fatal("검증 회신 범위 오류")
 	}
 	s.hangUp()
-	if s.ready != nil || s.healthy(time.Now()) {
+	if s.ready != nil || s.probeOpen.Load() || s.healthy(time.Now()) {
 		t.Fatal("연결 종료 뒤 준비 상태 유지")
 	}
 	if _, err := openMonitor(os.Getenv("AUDITMAN_STATE"), mustBaseline(t)); err == nil {

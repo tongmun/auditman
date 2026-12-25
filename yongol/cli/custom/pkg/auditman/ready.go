@@ -45,6 +45,7 @@ func (s *server) healthy(now time.Time) bool {
 }
 
 func (s *server) stopReady() {
+	s.probeOpen.Store(false)
 	if s.ready != nil {
 		s.ready.Close()
 		s.ready = nil
@@ -69,6 +70,7 @@ func (s *server) listenProbe(address string) error {
 		return errors.New("감사 준비 검사 포트를 열 수 없습니다")
 	}
 	s.ready = ln
+	s.probeOpen.Store(true)
 	go func() {
 		for {
 			c, err := ln.Accept()

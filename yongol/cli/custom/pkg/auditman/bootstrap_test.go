@@ -38,7 +38,7 @@ func TestPreflight(t *testing.T) {
 	request(old, "heartbeat", false)
 	run()
 	b.want("ack " + old)
-	if s.healthy(time.Now()) || s.ready == nil {
+	if s.healthy(time.Now()) || s.ready == nil || !s.probeOpen.Load() {
 		t.Fatal("사전 준비와 실측 혼동")
 	}
 	conn, e := net.DialTimeout("tcp", s.ready.Addr().String(), time.Second)

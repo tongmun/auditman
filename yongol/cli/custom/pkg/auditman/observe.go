@@ -11,6 +11,7 @@ import (
 
 // Funcs는 Tangdown에서 부르는 함수 목록이다.
 var Funcs = tm.Registry{
+	"AuditPage":  {Fn: AuditPage, Usage: "in: {email: string, trace: string, local-origin: string}\nout: {content: string, policy: string}\n"},
 	"Open":       {Fn: Open},
 	"Close":      {Fn: Close},
 	"CommandSet": {Fn: CommandSet, Usage: "in: {email: string, trace: string}\nout: {service: string, commands: any}\n"},

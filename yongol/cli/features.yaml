@@ -13,8 +13,12 @@ features:
         public: true
   - id: web
     name: 감사 조회
-    desc: 통문을 통해 허가된 로그 집계만 읽는다.
+    desc: 통문을 통해 허가된 감사 현황과 로그 집계를 읽는다.
     ops:
+      - op: AuditPage
+        path: GET /auditman/
+        desc: 로컬 통문에서 감사 모드와 준비 검사 상태를 확인한다.
+        public: true
       - op: CommandSet
         path: GET /api/auditman/commands
         desc: 감사맨이 제공하는 조회 명령을 나열한다.

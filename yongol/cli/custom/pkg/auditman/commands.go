@@ -16,6 +16,8 @@ import (
 )
 
 type webRuntime struct {
+	mode   string
+	ready  *atomic.Bool
 	stop   context.CancelFunc
 	done   chan struct{}
 	path   string
@@ -30,7 +32,15 @@ func Open(c tm.Context, _ tm.Backing) error {
 		return e
 	}
 	ctx, cancel := context.WithCancel(tm.GoContext(c))
-	w := &webRuntime{cancel, make(chan struct{}), s.monitor.path, s.monitor.base.LogMan}
+	base := s.monitor.base
+	mode := "synthetic"
+	switch {
+	case base.Bootstrap:
+		mode = "bootstrap"
+	case base.live():
+		mode = "live"
+	}
+	w := &webRuntime{stop: cancel, done: make(chan struct{}), path: s.monitor.path, config: base.LogMan, mode: mode, ready: &s.probeOpen}
 	if !current.CompareAndSwap(nil, w) {
 		cancel()
 		return errState

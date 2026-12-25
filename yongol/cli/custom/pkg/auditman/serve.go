@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	tm "github.com/tangine/tangine/go/pkg/tangine"
@@ -65,10 +66,11 @@ func (s *server) listen(ctx context.Context) {
 }
 
 type server struct {
-	ready   net.Listener
-	monitor *monitor
-	client  *tongmun.Client
-	log     *log.Logger
+	probeOpen atomic.Bool
+	ready     net.Listener
+	monitor   *monitor
+	client    *tongmun.Client
+	log       *log.Logger
 }
 
 func (s *server) run(ctx context.Context) {

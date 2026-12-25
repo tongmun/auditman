@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ko"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>감사 현황 · 통문</title>
+<link rel="icon" href="data:image/png;base64,{{TONGMUN_FAVICON}}">
+<style>/*TONGMUN_UI*/</style>
+</head><body><main class="shell">
+<header class="top">{{TONGMUN_HOME}}<small class="tm-muted">AuditMan · 읽기 전용</small></header>
+<section class="tm-heading"><h1>감사 현황</h1><a class="button" href="/auditman/">새로고침</a></section>
+<p class="tm-muted">실행 방식과 준비 상태만 표시합니다. 감사 결과는 표시하지 않습니다.</p>
+<article class="tm-list">
+<details open>
+<summary><b>실행 방식</b><span></span><span></span><em>{{.Mode}}</em></summary>
+<div>{{.Detail}}</div>
+</details>
+<details open>
+{{if not .Probe}}<summary><b>상시 감사</b><span></span><span></span><em>대상 아님</em></summary>
+<div>합성 시험에서는 상시 감사 준비 검사를 하지 않습니다.</div>
+{{else}}<summary><b>{{.Probe}}</b><span></span><span></span><em{{if not .Ready}} class="tm-error"{{end}}>{{if .Ready}}준비됨{{else}}준비 안 됨{{end}}</em></summary>
+<div>{{if .Ready}}TCP 준비 검사 포트가 열려 있습니다.{{else}}TCP 준비 검사 포트가 닫혀 있습니다. 준비 조건을 확인하세요.{{end}}<p>포트 상태만 나타냅니다. 감사 성공이나 이상 없음을 뜻하지 않습니다.</p></div>{{end}}
+</details>
+</article>
+</main></body></html>
