@@ -1,7 +1,10 @@
 package auditman
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,5 +65,46 @@ func TestLogManSupplement(t *testing.T) {
 	q <- evt
 	if m.drainLogs(evt.at) != nil || len(m.state.Gaps) != 0 || len(m.state.Outbox) != 2 {
 		t.Fatal("공백 복구 실패")
+	}
+}
+
+func TestLogManRenewal(t *testing.T) {
+	c := logConfig{Services: []string{"demo"}}
+	now := time.Now()
+	control := func(v int, d time.Duration) string {
+		return fmt.Sprintf("{\"renewed\":%d,\"expires_unix_ms\":%d}\n", v, now.Add(d).UnixMilli())
+	}
+	gap := "{\"gap\":{}}\n"
+	run := func(body string, ttl time.Duration, supported bool) int {
+		h := http.Header{}
+		if supported {
+			h.Set("X-Logman-Renewal", "v1")
+			h.Set("X-Logman-Expires", fmt.Sprint(now.Add(ttl).UnixMilli()))
+		}
+		res := &http.Response{Header: h, Body: io.NopCloser(strings.NewReader(body))}
+		defer res.Body.Close()
+		out := make(chan logSample, 205)
+		var policy int64
+		watch := time.AfterFunc(time.Minute, func() {})
+		defer watch.Stop()
+		c.consume(context.Background(), out, &policy, res, 3, watch)
+		return len(out)
+	}
+	if run(strings.Repeat(gap, 199)+control(3, 54*time.Second)+gap+gap, 10*time.Second, true) != 200 {
+		t.Fatal("renewal changed count limit")
+	}
+	if run(control(3, 54*time.Second), 10*time.Second, true) != 0 {
+		t.Fatal("control treated as a sample")
+	}
+	if run(control(3, 54*time.Second)+gap, 10*time.Second, true) != 1 {
+		t.Fatal("renewal dropped next row")
+	}
+	for _, bad := range []string{control(2, 54*time.Second), control(4, 54*time.Second), control(3, 5*time.Second), control(3, time.Minute), "{\"renewed\":3}\n"} {
+		if run(bad+gap, 10*time.Second, true) != 0 {
+			t.Fatal("invalid renewal accepted")
+		}
+	}
+	if run(gap, -time.Second, true) != 0 || run(gap, 0, false) != 1 {
+		t.Fatal("expiry or legacy")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"os"
@@ -96,12 +97,15 @@ func (c logConfig) stream(ctx context.Context, out chan<- logSample, policy *int
 	}
 	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{cert}}, DisableCompression: true, ResponseHeaderTimeout: 10 * time.Second}
 	defer tr.CloseIdleConnections()
-	limited, cancel := context.WithTimeout(ctx, time.Minute)
+	limited, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	req, e := http.NewRequestWithContext(limited, http.MethodGet, c.URL, nil)
 	if e != nil {
 		return
 	}
+	req.Header.Set("X-Logman-Renewal", "v1")
+	watch := time.AfterFunc(time.Minute, cancel)
+	defer watch.Stop()
 	res, e := tr.RoundTrip(req)
 	if e != nil {
 		return
@@ -111,11 +115,56 @@ func (c logConfig) stream(ctx context.Context, out chan<- logSample, policy *int
 	if e != nil || version < 1 || version < *policy || len(res.Header.Values("X-Roleman-Version")) != 1 || res.StatusCode != 200 || res.Header.Get("Content-Type") != "application/x-ndjson" {
 		return
 	}
+	c.consume(limited, out, policy, res, version, watch)
+}
+
+func (c logConfig) consume(limited context.Context, out chan<- logSample, policy *int64, res *http.Response, version int64, watch *time.Timer) {
+	var until time.Time
+	h, x := res.Header.Values("X-Logman-Renewal"), res.Header.Values("X-Logman-Expires")
+	if len(h)+len(x) > 0 {
+		if len(h) != 1 || h[0] != "v1" || len(x) != 1 {
+			return
+		}
+		ms, err := strconv.ParseInt(x[0], 10, 64)
+		until = time.UnixMilli(ms)
+		if err != nil || !resetExpiry(watch, until, time.Time{}) {
+			return
+		}
+	}
 	*policy = version
 	scan := bufio.NewScanner(res.Body)
 	scan.Buffer(make([]byte, 4096), 16<<10)
-	for n := 0; n < 200 && scan.Scan(); n++ {
-		row := c.sample(scan.Bytes(), time.Now())
+	for n := 0; n < 200 && scan.Scan(); {
+		now := time.Now()
+		if limited.Err() != nil {
+			return
+		}
+		if !until.IsZero() {
+			if !now.Before(until) {
+				return
+			}
+			var keys map[string]json.RawMessage
+			if json.Unmarshal(scan.Bytes(), &keys) != nil {
+				return
+			}
+			if keys["renewed"] != nil || keys["expires_unix_ms"] != nil {
+				var grant struct {
+					Version int64 `json:"renewed"`
+					Expiry  int64 `json:"expires_unix_ms"`
+				}
+				if !decodeExact(scan.Bytes(), &grant) || grant.Version != version {
+					return
+				}
+				next := time.UnixMilli(grant.Expiry)
+				if !resetExpiry(watch, next, until) {
+					return
+				}
+				until = next
+				continue
+			}
+		}
+		n++
+		row := c.sample(scan.Bytes(), now)
 		row.policy = version
 		select {
 		case <-limited.Done():
@@ -123,6 +172,18 @@ func (c logConfig) stream(ctx context.Context, out chan<- logSample, policy *int
 		case out <- row:
 		}
 	}
+}
+
+// 같은 연결의 제어행은 관측 자료나 센서 심박으로 계산하지 않는다.
+func resetExpiry(watch *time.Timer, next, previous time.Time) bool {
+	now := time.Now()
+	if !next.After(now) || next.Sub(now) > 55*time.Second || !next.After(previous) {
+		return false
+	}
+	if !previous.IsZero() && (!previous.After(now) || previous.Sub(now) > 15*time.Second) {
+		return false
+	}
+	return watch.Reset(next.Sub(now))
 }
 
 // 보조 자료는 센서의 lastActivity나 독립 원장의 confirmed를 갱신하지 않는다.
