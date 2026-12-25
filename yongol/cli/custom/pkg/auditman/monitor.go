@@ -19,7 +19,7 @@ import (
 	"auditman/internal/tangdown/cli/services/policy"
 )
 
-// retention은 같은 사건으로 잇고 재전달을 알아보는 기간이다. 통문은 확인하지 않은 배달을 7일 동안 다시 보낸다.
+// retention은 같은 사건으로 잇고 재전달을 알아보는 기간이다. 감사맨의 합성 시험에서는 7일간 근거를 유지한다.
 const retention = 7 * 24 * time.Hour
 
 // state는 다시 시작해도 이어 가는 기록이다. 관측의 원문은 두지 않는다.
@@ -30,7 +30,7 @@ type state struct {
 	Last      map[string]time.Time `json:"last"`               // 감시 칸 → 마지막 관측 시각
 	Gaps      map[string]time.Time `json:"gaps"`               // 감시 칸 → 열린 공백의 시작
 	Incidents map[string]*incident `json:"incidents"`          // 사건의 열쇠(해시) → 사건
-	Outbox    []outbound           `json:"outbox"`             // 통문이 아직 접수하지 않은 보고
+	Outbox    []outbound           `json:"outbox"`             // MsgMan이 아직 접수하지 않은 보고
 }
 
 // incident는 이어지는 사건 하나다. Seen은 이미 보고한 근거의 해시와 받은 시각이다.
@@ -39,7 +39,7 @@ type incident struct {
 	Seen map[string]time.Time `json:"seen"`
 }
 
-// outbound는 보고 한 건이다. ID가 내용의 해시라서 다시 보내도 통문의 "발행 내용 충돌"이 나지 않는다.
+// outbound는 보고 한 건이다. ID가 내용의 해시라서 다시 보내도 MsgMan의 "발행 내용 충돌"이 나지 않는다.
 type outbound struct {
 	Case       string          `json:"case,omitempty"`
 	Operator   string          `json:"operator,omitempty"`
@@ -352,7 +352,7 @@ func (m *monitor) send(r report, subject string, at time.Time) error {
 	return nil
 }
 
-// sent는 통문이 접수한 맨 앞의 보고를 뺀다.
+// sent는 MsgMan이 접수한 맨 앞의 보고를 뺀다.
 func (m *monitor) sent() {
 	o := m.state.Outbox[0]
 	if h := m.state.Cases[o.Case]; h != nil && h.Report == o.ID {

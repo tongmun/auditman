@@ -24,7 +24,7 @@ type service struct {
 	StoredXSSEnabled bool   `yaml:"stored_xss_enabled"`
 	readFixture      func(string) ([]byte, error)
 	Name             string            `yaml:"name"`
-	Publishers       map[string]string `yaml:"publishers"` // 출처 → 통문 인스턴스
+	Publishers       map[string]string `yaml:"publishers"` // 출처 → 토문 인스턴스
 	Silence          time.Duration     `yaml:"silence"`    // 허용하는 무수신 시간
 	// Versions는 버전 → 런타임 행동 → 허용한 대상이다.
 	Versions map[string]map[string][]string `yaml:"versions"`

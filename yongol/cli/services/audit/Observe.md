@@ -1,6 +1,6 @@
 # 합성 관측 판정
 
-합성 관측 한 건을 [관측 정책](../policy/Observation.md)으로 판정한다. 통문에 연결하지 않고 저장하지 않는다.
+합성 관측 한 건을 [관측 정책](../policy/Observation.md)으로 판정한다. MsgMan에 연결하지 않고 저장하지 않는다.
 
 `judgment`는 다음 가운데 하나다.
 

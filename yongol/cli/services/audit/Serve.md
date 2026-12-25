@@ -1,6 +1,6 @@
 # 관측 받기
 
-통문에서 `audit.observed`를 계속 받아 [관측 정책](../policy/Observation.md)과 [감시 공백 정책](../policy/Coverage.md)으로 판정하고 `audit.incident`로 보고한다. 관찰과 보고만 한다.
+MsgMan에서 `audit.observed`를 계속 받아 [관측 정책](../policy/Observation.md)과 [감시 공백 정책](../policy/Coverage.md)으로 판정하고 `audit.incident`로 보고한다. 관찰과 보고만 한다.
 
 ## tangdown:주제
 

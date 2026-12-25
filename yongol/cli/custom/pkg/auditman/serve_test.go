@@ -66,8 +66,8 @@ services:
 	}
 }
 
-// bus는 시험에서만 쓰는 모의 통문이다. 상호 TLS, 미확인 배달 한 건, 재접속 뒤의 재배달,
-// 같은 ID의 다른 내용 거절을 통문의 계약대로 흉내 낸다.
+// bus는 시험에서만 쓰는 모의 MsgMan이다. 상호 TLS, 미확인 배달 한 건, 재접속 뒤의 재배달,
+// 같은 ID의 다른 내용 거절을 MsgMan의 계약대로 흉내 낸다.
 type bus struct {
 	t      *testing.T
 	events chan string // "publish 종류 상태"와 "ack ID"를 온 순서대로 담는다
@@ -79,6 +79,10 @@ type bus struct {
 	accepted map[string]fields
 	fault    string // 다음 publish 하나에 낼 장애. "끊김"은 저장한 뒤 응답 없이 끊는다
 	register fields
+	// 시험용 Service는 새 WSS 연결을 세 논리 파드에 차례로 배정한다.
+	connections int
+	pods        [3]int
+	lostSignal  bool
 }
 
 func (b *bus) deliver(publisher, id string, at time.Time, payload fields) {
@@ -86,6 +90,9 @@ func (b *bus) deliver(publisher, id string, at time.Time, payload fields) {
 	defer b.mu.Unlock()
 	b.queue = append(b.queue, fields{"type": "delivery", "version": 1, "publisher": publisher, "id": id,
 		"topic": topicObserved, "occurred_at": at.UTC().Format(time.RFC3339Nano), "subject": "synthetic", "payload": payload})
+	if b.lostSignal {
+		return
+	}
 	b.next()
 }
 
@@ -105,11 +112,26 @@ func (b *bus) write(f fields) {
 }
 
 func (b *bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/ws" || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.Header.Get("Authorization") != "" {
+		http.Error(w, "mTLS required", http.StatusUnauthorized)
+		return
+	}
+	b.mu.Lock()
+	pod := b.connections % len(b.pods)
+	b.connections++
+	b.mu.Unlock()
+	b.servePod(pod, w, r)
+}
+
+func (b *bus) servePod(pod int, w http.ResponseWriter, r *http.Request) {
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
+	b.mu.Lock()
+	b.pods[pod]++
+	b.mu.Unlock()
 	for {
 		_, data, err := conn.Read(r.Context())
 		var f fields
@@ -125,6 +147,71 @@ func (b *bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.conn = nil
 	}
 	b.mu.Unlock()
+}
+
+func TestMsgManThreePodsLedgerRecovery(t *testing.T) {
+	b := startBus(t, quietBaseline)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	path := os.Getenv("AUDITMAN_STATE")
+	base, err := readBaseline(os.Getenv("AUDITMAN_BASELINE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect := func() *server {
+		m, err := openMonitor(path, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := dial(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &server{monitor: m, client: c, log: log.New(io.Discard, "", 0)}
+		t.Cleanup(s.hangUp)
+		return s
+	}
+	first := connect()
+	b.mu.Lock()
+	b.lostSignal = true
+	b.fault = "끊김"
+	b.mu.Unlock()
+	now := time.Now()
+	b.deliver("sensor-runtime", "observation-1", now, activity(fields{"object": "other"}))
+	b.mu.Lock()
+	if b.held || len(b.queue) != 1 {
+		b.mu.Unlock()
+		t.Fatal("통지 없이 배달하거나 원장 누락")
+	}
+	// 파드의 주기적 조회 한 번을 모의한다. 원장에 저장된 동일 건을 다시 읽는다.
+	b.next()
+	b.mu.Unlock()
+	if err := first.step(ctx); err == nil {
+		t.Fatal("접수 응답 유실을 재현하지 못함")
+	}
+	b.want("publish unexplained open")
+	first.hangUp()
+	second := connect()
+	if err := second.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.want("ack observation-1")
+	second.hangUp()
+	third := connect()
+	b.deliver("sensor-runtime", "observation-2", now, activity(fields{"object": "other"}))
+	b.mu.Lock()
+	b.next()
+	b.mu.Unlock()
+	if err := third.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.want("ack observation-2")
+	b.quiet()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.pods != [3]int{1, 1, 1} || len(b.queue) != 0 || len(b.accepted) != 1 {
+		t.Fatal("파드 교체 후 보고 중복 또는 확인 누락")
+	}
 }
 
 // handle은 연결을 이어 갈지 알려 준다.
@@ -175,7 +262,7 @@ func (b *bus) want(events ...string) {
 		select {
 		case got := <-b.events:
 			if got != want {
-				b.t.Fatalf("통문이 받은 것 = %q, 기대 = %q", got, want)
+				b.t.Fatalf("MsgMan이 받은 것 = %q, 기대 = %q", got, want)
 			}
 		case <-time.After(15 * time.Second):
 			b.t.Fatalf("%q가 오지 않음", want)
@@ -192,7 +279,7 @@ func (b *bus) quiet() {
 	}
 }
 
-// startBus는 모의 통문을 띄우고 AuditMan의 환경변수를 임시 폴더의 합성 인증서로 채운다.
+// startBus는 모의 MsgMan을 띄우고 AuditMan의 환경변수를 임시 폴더의 합성 인증서로 채운다.
 func startBus(t *testing.T, base string) *bus {
 	t.Helper()
 	dir := t.TempDir()
@@ -303,7 +390,7 @@ func TestServeReportsBeforeAck(t *testing.T) {
 		t.Errorf("등록 = %v", r)
 	}
 
-	// 통문이 보고를 저장하고 응답 전에 끊겨도, 같은 보고를 다시 보내고 재배달을 확인한다.
+	// MsgMan이 보고를 저장하고 응답 전에 끊겨도, 같은 보고를 다시 보내고 재배달을 확인한다.
 	b.mu.Lock()
 	b.fault = "끊김"
 	b.mu.Unlock()
@@ -425,7 +512,7 @@ func TestServeDetectsSilence(t *testing.T) {
 	b.quiet()
 }
 
-// 통문에 닿지 않는 동안 생긴 공백도 상태에 남고, 다시 떴을 때 보고한다.
+// MsgMan에 닿지 않는 동안 생긴 공백도 상태에 남고, 다시 떴을 때 보고한다.
 func TestServeKeepsGapWhileDisconnected(t *testing.T) {
 	b := startBus(t, strings.Replace(quietBaseline, "1h", "1s", 1))
 	address := os.Getenv("TONGMUN_CLIENT_URL")

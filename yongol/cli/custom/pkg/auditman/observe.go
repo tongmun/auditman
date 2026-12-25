@@ -15,7 +15,7 @@ var Funcs = tm.Registry{
 	"Observe": {Fn: Observe, Usage: "in:\n  input: string\nout:\n  judgment: string\n"},
 }
 
-// Observe는 합성 관측 한 건을 판정한다. 통문에 연결하지 않고 저장하지 않는다.
+// Observe는 합성 관측 한 건을 판정한다. MsgMan에 연결하지 않고 저장하지 않는다.
 func Observe(c tm.Context, b tm.Backing) error {
 	input, err := tm.Arg[string](c, b, "input")
 	if err != nil {

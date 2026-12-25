@@ -23,7 +23,7 @@ const (
 	retryAfter = 5 * time.Second
 )
 
-// Serve는 관측을 계속 받아 판정하고 보고한다. 통문에 닿지 않아도 떠서 공백을 재고, 닿으면 밀린 보고를 보낸다.
+// Serve는 관측을 계속 받아 판정하고 보고한다. MsgMan에 닿지 않아도 떠서 공백을 재고, 닿으면 밀린 보고를 보낸다.
 func Serve(c tm.Context, _ tm.Backing) error {
 	// Kubernetes는 파드를 내릴 때 SIGTERM을 보낸다.
 	ctx, cancel := signal.NotifyContext(tm.GoContext(c), syscall.SIGTERM)
@@ -85,7 +85,7 @@ func (s *server) step(ctx context.Context) error {
 			return err
 		}
 		s.client = client
-		s.log.Print("통문에 접속했습니다")
+		s.log.Print("MsgMan에 접속했습니다")
 	}
 	if err := s.flush(ctx); err != nil {
 		return err
@@ -105,7 +105,7 @@ func (s *server) step(ctx context.Context) error {
 	if err := s.monitor.save(); err != nil {
 		return err
 	}
-	// 보고가 모두 접수된 뒤에만 확인한다. 그 전에 끊기면 통문이 관측을 다시 보낸다.
+	// 보고가 모두 접수된 뒤에만 확인한다. 그 전에 끊기면 MsgMan이 관측을 다시 보낸다.
 	if err := s.flush(ctx); err != nil {
 		return err
 	}
@@ -142,16 +142,16 @@ func (s *server) flush(ctx context.Context) error {
 	return nil
 }
 
-// dial은 TONGMUN_CLIENT_* 환경변수로 통문에 상호 TLS로 접속한다.
+// dial은 TONGMUN_CLIENT_* 환경변수로 MsgMan에 상호 TLS로 접속한다.
 func dial(ctx context.Context) (*tongmun.Client, error) {
 	ca, err := os.ReadFile(os.Getenv("TONGMUN_CLIENT_CA_FILE"))
 	roots := x509.NewCertPool()
 	if err != nil || !roots.AppendCertsFromPEM(ca) {
-		return nil, errors.New("통문 서버 CA를 읽지 못했습니다")
+		return nil, errors.New("MsgMan 서버 CA를 읽지 못했습니다")
 	}
 	cert, err := tls.LoadX509KeyPair(os.Getenv("TONGMUN_CLIENT_CERT_FILE"), os.Getenv("TONGMUN_CLIENT_KEY_FILE"))
 	if err != nil {
-		return nil, errors.New("통문 클라이언트 인증서를 읽지 못했습니다")
+		return nil, errors.New("MsgMan 클라이언트 인증서를 읽지 못했습니다")
 	}
 	limited, cancel := context.WithTimeout(ctx, requestLimit)
 	defer cancel()
@@ -161,7 +161,7 @@ func dial(ctx context.Context) (*tongmun.Client, error) {
 		RootCAs: roots, ClientCertificate: &cert,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("통문에 접속하지 못했습니다: %w", err)
+		return nil, fmt.Errorf("MsgMan에 접속하지 못했습니다: %w", err)
 	}
 	return client, nil
 }

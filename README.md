@@ -9,15 +9,17 @@
 | 명령 | 하는 일 |
 |---|---|
 | `auditman serve` | MsgMan에서 `audit.observed`를 계속 받아 판정하고 `audit.incident`를 발행한다 |
-| `auditman observe <JSON>` | 합성 관측 한 건을 판정해 출력한다. 통문에 연결하거나 저장하지 않는다 |
+| `auditman observe <JSON>` | 합성 관측 한 건을 판정해 출력한다. MsgMan에 연결하거나 저장하지 않는다 |
 
 | 환경변수 | 뜻 |
 |---|---|
 | `AUDITMAN_BASELINE` | 신뢰할 수 있는 운영자가 감시 대상, 버전별 기준, 승인한 배포를 적은 YAML 파일. 읽기 전용으로 제공한다. 시작할 때 한 번만 읽으므로 승인 내용 변경 뒤 다시 시작한다 |
 | `AUDITMAN_STATE` | `serve`의 상태 파일. 없으면 만든다. 재시작 뒤에도 남는 곳에 두고 한 프로세스만 쓴다 |
-| `TONGMUN_CLIENT_URL`, `_INSTANCE`, `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE` | 통문 접속. 상호 TLS(`wss`)만 쓴다 |
+| `TONGMUN_CLIENT_URL`, `_INSTANCE`, `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE` | 내부 MsgMan Service의 WSS 주소와 상호 TLS 인증서. 통문을 경유하지 않는다 |
 
 MsgMan에서 이 인스턴스에 `audit.observed` 구독과 `audit.incident` 발행 권한을 승인해야 한다.
+
+`TONGMUN_CLIENT_URL`은 통문 SDK가 읽는 기존 환경변수다. 주소는 내부 MsgMan Service의 `wss://<서비스 DNS>:<포트>/ws`로 지정한다. 클라이언트는 이 주소 하나에 직접 접속한다. 통문이나 GateMan으로 우회하거나 파드별로 연결하지 않는다. 실제 대상 서비스의 신원은 설정한 주소, 신뢰 CA와 서버 인증서 검증에 달려 있다.
 
 ## MsgMan 독립 감사
 
@@ -25,7 +27,11 @@ MsgMan에서 이 인스턴스에 `audit.observed` 구독과 `audit.incident` 발
 
 일반 전역 보고의 확정된 구독자 0명, 인수 필수 대상 미배정, 기대 목록 미상, 기한 전 지연을 구분한다. 독립 관측이 오래되면 감시 공백을 연다. 장애 관측이 있으면 장애를 기록한다. 독립 관측이 정상이고 인수 기한이 지난 뒤에만 누락을 의심한다. 다른 대상이 인수한 경우는 선별 누락 의심이다. 승인 밖 인수와 철회 뒤 인수도 구분해 기록한다.
 
+MsgMan 파드 3개가 PostgreSQL 원장을 공유하는 구성에서 `LISTEN/NOTIFY`는 새 메시지를 확인하라는 신호다. 신호를 놓치면 MsgMan이 원장을 다시 조회한다. 감사맨은 그 신호나 중개 원장을 인수 증거로 쓰지 않는다. 독립적으로 정한 재조회 유예가 끝나기 전에 수신자 인수가 확인되면 누락 사건을 열지 않는다. 파드가 바뀌어도 발행자와 메시지 ID로 대조한다.
+
 합성 시험에서는 MsgMan과 공용 DB 없이 사건 번호별 긴급 인계 파일을 쓴다. 복구 후 같은 사건 번호로 한 번만 정산한다. 인수가 필요한 사건을 운영자에게 지정 보고하고, 접수·운영자 인수·해결을 별도로 기록한다. 원래 관측의 수신 확인은 사건의 종결과 다르다. 지정 보고의 수신자가 없거나 응답이 사라져도 전역으로 바꾸지 않는다.
+
+현재 [MsgMan 계약](../msgman/README.md)에서는 지정 대상이 없어도 발행 기록을 접수할 수 있다. 이 경우 수신자가 뒤에 등록하거나 발행자가 같은 ID로 재시도해도 소급 전달되지 않는다. 합성 시험에서는 독립 인수 증거가 생기기 전까지 미결 상태가 재시작 뒤에도 유지된다. 실제 재인계 절차는 아직 연결하지 않았다.
 
 독립 증거 공급자, 지정 운영자와 긴급 인계 경로는 합성 시험에서만 주입했다. 기본 실행은 기존 전역 보고를 유지한다. 인계 파일은 별도 감시자가 확인해야 하며, 실제 통보가 도달했다는 증거가 되지 않는다. 감사맨 자체가 멈추면 외부 감시자가 그 중단을 확인해야 한다.
 
@@ -51,14 +57,14 @@ approvals:
     until: 2026-01-02T04:00:00Z
 ```
 
-- `publishers`: 출처마다 관측을 맡긴 통문 인스턴스. 적은 출처만 감시한다. `runtime`은 런타임 센서, `kubernetes`는 Kubernetes 감사 로그다. 한 출처가 다른 출처를 대신하지 않는다.
+- `publishers`: 출처마다 관측을 맡긴 토문 인스턴스. 적은 출처만 감시한다. `runtime`은 런타임 센서, `kubernetes`는 Kubernetes 감사 로그다. 한 출처가 다른 출처를 대신하지 않는다.
 - `silence`: 허용하는 무수신 시간. 1초 이상. 수집기의 생존 신호 간격보다 길게 잡는다.
 - `versions`: 버전마다 정상으로 보는 `exec`, `connect`, `write`의 대상. 배포는 여기에 적을 수 없다.
 - `approvals`: 승인한 활동 한 건씩. 대상(서비스, 버전, `target`, `object`), 행동, 주체, 시간(`from` 이상 `until` 미만)이 모두 같아야 설명으로 인정한다. 관측이 스스로 승인을 주장하면 계약 위반이다.
 
 ## 배포본과 저장 자료 감사
 
-용골의 `yongl audit SPECS ROOT --out FILE`로 만든 `yongol-audit/v1` 파일은 감사 대상과 분리해 보관한다. 서비스의 `publishers`에 `integrity`를 맡은 통문 인스턴스를 지정한다. 같은 서비스에 `baseline_path`로 기준 파일 경로를, `baseline_sha256`으로 독립적인 배포 승인 절차에서 확보한 파일 전체의 SHA-256 소문자 64자리 값을 적는다. 관측 발행자가 두 값을 정할 수 없도록 한다. 기준 파일이 없거나 해시·서비스·버전이 다르면 확인 불가다. 배열의 `null`은 미확정이며 빈 목록은 허용 항목이 없다는 뜻이다.
+용골의 `yongl audit SPECS ROOT --out FILE`로 만든 `yongol-audit/v1` 파일은 감사 대상과 분리해 보관한다. 서비스의 `publishers`에 `integrity`를 맡은 토문 인스턴스를 지정한다. 같은 서비스에 `baseline_path`로 기준 파일 경로를, `baseline_sha256`으로 독립적인 배포 승인 절차에서 확보한 파일 전체의 SHA-256 소문자 64자리 값을 적는다. 관측 발행자가 두 값을 정할 수 없도록 한다. 기준 파일이 없거나 해시·서비스·버전이 다르면 확인 불가다. 배열의 `null`은 미확정이며 빈 목록은 허용 항목이 없다는 뜻이다.
 
 ```json
 {"synthetic":true,"source":"integrity","service":"web-demo","action":"file_check","version":"1.0.0","target":"web-demo-1","object":"bin/web","actor":"reader","evidence":"sensor-1","detail":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
@@ -93,8 +99,8 @@ approvals:
 
 - `status`는 처음이면 `open`, 같은 사건의 새 근거면 `repeated`, 공백 뒤 관측이 다시 들어오면 `recovered`다. 이어지는 보고는 `incident` 번호가 같다. `recovered`는 공백 동안 아무 일이 없었다는 뜻이 아니다. 활동 사건을 종결하는 보고는 없다.
 - `object`는 싣지 않는다. `evidence`로 센서의 원본을 찾는다. `untrusted`와 `malformed`에는 발행자와 메시지 ID만 싣는다.
-- 보고가 통문에 접수된 뒤에만 관측을 `ack`한다. 도중에 끊기면 통문이 관측을 다시 배달하고, 이미 보고한 근거는 다시 보고하지 않는다. 메시지 ID가 달라도 내용, 근거 번호, 시각이 같으면 같은 근거다. 근거는 7일 동안 기억한다.
-- 공백은 관측이 오지 않아도 타이머로 찾는다. 통문과 끊긴 동안의 공백은 상태 파일에 적었다가 접속하면 보낸다. AuditMan 자신이 꺼져 있던 구간도 다음 관측에서 드러난다. 받은 시각이 아니라 관측한 시각으로 재므로 밀린 옛 관측은 공백을 닫지 않는다.
+- 보고가 MsgMan에 접수된 뒤에만 관측을 `ack`한다. 도중에 끊기면 MsgMan이 관측을 다시 배달하고, 이미 보고한 근거는 다시 보고하지 않는다. 메시지 ID가 달라도 내용, 근거 번호, 시각이 같으면 같은 근거다. 근거는 7일 동안 기억한다.
+- 공백은 관측이 오지 않아도 타이머로 찾는다. MsgMan과 끊긴 동안의 공백은 상태 파일에 적었다가 접속하면 보낸다. AuditMan 자신이 꺼져 있던 구간도 다음 관측에서 드러난다. 받은 시각이 아니라 관측한 시각으로 재므로 밀린 옛 관측은 공백을 닫지 않는다.
 - AuditMan이 멈춰 있는 동안에는 아무 보고도 나가지 않는다. AuditMan이 살아 있는지는 밖에서 따로 보아야 한다.
 - 현재 상태 파일은 합성 시험용이다. 상태를 잃으면 공백과 중복 기록도 잃는다. 근거 건수 상한이 없고 저장할 때 전체를 다시 쓰므로 다량의 관측을 받기 전 보관 비용을 검증해야 한다. 서비스마다 배포 기준 한 버전을 지정하며 교체 중 다른 버전은 확인 불가로 남긴다.
 
@@ -112,7 +118,9 @@ timeout 200 yongl gen yongol artifacts &&
 (cd artifacts/backend && timeout 120 go build -o ../auditman ./cmd/auditman && timeout 300 go test -race ./pkg/auditman)
 ```
 
-시험은 상호 TLS를 쓰는 모의 통문을 프로세스 안에 띄우고 실제 통문 SDK로 접속한다. 운영 통문이나 클러스터에는 연결하지 않는다.
+시험은 상호 TLS를 쓰는 모의 MsgMan을 프로세스 안에 띄우고 실제 통문 SDK로 접속한다. 운영 MsgMan이나 클러스터에는 연결하지 않는다.
+
+`TestMsgManThreePodsLedgerRecovery`는 하나의 WSS 주소에서 세 논리 파드로 연결을 바꾸며 공유 메모리 원장과 주기 조회 한 차례를 모의한다. `TestPollingDelayAndMissingReceipt`는 독립 인수 증거로 재조회 중 지연과 선별 누락을 구분한다. 실제 Kubernetes 부하 분산과 PostgreSQL 통지 시험은 이 저장소에서 수행하지 않는다.
 
 ## 합성 시험
 

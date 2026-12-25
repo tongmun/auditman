@@ -111,6 +111,42 @@ func TestReconcileOnce(t *testing.T) {
 	}
 }
 
+func TestPollingDelayAndMissingReceipt(t *testing.T) {
+	m := newMonitor(t, filepath.Join(t.TempDir(), "state"))
+	m.operator = "operator"
+	// 접수는 발행 측, 인수는 각 수신 측의 독립 증거다. 알림 손실은 증거가 아니다.
+	a := auditSummary{
+		acceptedAt: noon, expected: map[string]bool{"one": true, "two": true},
+		received: map[string]bool{"one": true}, deferredUntil: noon.Add(2 * time.Minute),
+	}
+	check := func(key string, elapsed time.Duration) {
+		t.Helper()
+		if err := m.compareSummary(key, a, time.Minute, false, noon.Add(elapsed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("polled", 90*time.Second)
+	expect(t, "재조회 유예", m.drain(t))
+	a.received["two"] = true
+	check("polled", 2*time.Minute)
+	expect(t, "통지 없이 원장 조회로 인수", m.drain(t))
+	delete(a.received, "two")
+	check("overdue", 2*time.Minute)
+	r := m.drain(t)
+	expect(t, "기한 뒤에도 수신 측 증거 없음", r, "msgman open")
+	if r[0].Reason != "selective_missing" {
+		t.Fatal("일부 인수 누락이 드러나지 않음")
+	}
+	a.received["two"] = true
+	check("overdue", 3*time.Minute)
+	check("overdue", 4*time.Minute)
+	recovered := m.drain(t)
+	expect(t, "늦은 인수 한 번 정산", recovered, "msgman recovered")
+	if recovered[0].Incident != r[0].Incident {
+		t.Fatal("사건 번호 변경")
+	}
+}
+
 func TestUnauthorizedEscalation(t *testing.T) {
 	m := newMonitor(t, filepath.Join(t.TempDir(), "state"))
 	m.operator = "operator"
