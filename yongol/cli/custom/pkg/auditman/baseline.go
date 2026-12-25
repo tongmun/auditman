@@ -14,6 +14,7 @@ import (
 
 // baseline은 운영자가 적은 감시 대상과 설명의 근거다. 관측에서 온 값은 여기에 더하지 않는다.
 type baseline struct {
+	LogMan    *logConfig   `yaml:"logman"`
 	Audit     *auditConfig `yaml:"msgman_audit"`
 	Services  []service    `yaml:"services"`
 	Approvals []approval   `yaml:"approvals"`
@@ -67,6 +68,9 @@ func parseBaseline(data []byte) (*baseline, error) {
 		return nil, errBaseline
 	}
 	if _, ok := fields["msgman_audit"]; ok && (b.Audit == nil || !b.Audit.valid()) {
+		return nil, errBaseline
+	}
+	if _, ok := fields["logman"]; ok && (!b.live() || b.LogMan == nil || !b.LogMan.valid()) {
 		return nil, errBaseline
 	}
 	if len(b.Services) == 0 {

@@ -43,6 +43,11 @@ func Serve(c tm.Context, _ tm.Backing) error {
 			return errState
 		}
 	}
+	if base.LogMan != nil {
+		logs := make(chan logSample, 200)
+		m.logs = logs
+		go base.LogMan.follow(ctx, logs, m.state.LogPolicy)
+	}
 	s := &server{monitor: m, log: log.New(os.Stderr, "auditman: ", log.LstdFlags)}
 	s.run(ctx)
 	return nil

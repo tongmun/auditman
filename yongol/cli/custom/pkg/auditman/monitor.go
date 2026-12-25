@@ -24,15 +24,17 @@ const retention = 7 * 24 * time.Hour
 
 // state는 다시 시작해도 이어 가는 기록이다. 관측의 원문은 두지 않는다.
 type state struct {
-	Live      bool                 `json:"live"`
-	Watermark time.Time            `json:"watermark"`
-	Episodes  map[string]string    `json:"episodes,omitempty"` // 대조 대상별로 아직 복구를 확인하지 못한 사건
-	Cases     map[string]*handoff  `json:"cases,omitempty"`    // 사건별 지정 보고, 접수와 운영자 인수·해결은 별도다.
-	Started   map[string]time.Time `json:"started"`            // 첫 관측 이전에도 재시작을 넘어 무수신 시간을 잰다.
-	Last      map[string]time.Time `json:"last"`               // 감시 칸 → 마지막 관측 시각
-	Gaps      map[string]time.Time `json:"gaps"`               // 감시 칸 → 열린 공백의 시작
-	Incidents map[string]*incident `json:"incidents"`          // 사건의 열쇠(해시) → 사건
-	Outbox    []outbound           `json:"outbox"`             // MsgMan이 아직 접수하지 않은 보고
+	LogPolicy int64                 `json:"log_policy,omitempty"`
+	Logs      map[string]logSummary `json:"logs,omitempty"`
+	Live      bool                  `json:"live"`
+	Watermark time.Time             `json:"watermark"`
+	Episodes  map[string]string     `json:"episodes,omitempty"` // 대조 대상별로 아직 복구를 확인하지 못한 사건
+	Cases     map[string]*handoff   `json:"cases,omitempty"`    // 사건별 지정 보고, 접수와 운영자 인수·해결은 별도다.
+	Started   map[string]time.Time  `json:"started"`            // 첫 관측 이전에도 재시작을 넘어 무수신 시간을 잰다.
+	Last      map[string]time.Time  `json:"last"`               // 감시 칸 → 마지막 관측 시각
+	Gaps      map[string]time.Time  `json:"gaps"`               // 감시 칸 → 열린 공백의 시작
+	Incidents map[string]*incident  `json:"incidents"`          // 사건의 열쇠(해시) → 사건
+	Outbox    []outbound            `json:"outbox"`             // MsgMan이 아직 접수하지 않은 보고
 }
 
 // incident는 이어지는 사건 하나다. Seen은 이미 보고한 근거의 해시와 받은 시각이다.
@@ -90,6 +92,7 @@ var errState = errors.New("AUDITMAN_STATE의 상태 파일을 읽거나 쓰지 �
 
 // monitor는 관측과 시간의 흐름을 사건으로 바꾼다. 고루틴 하나에서만 쓴다.
 type monitor struct {
+	logs          <-chan logSample
 	lastActivity  map[string]time.Time
 	confirmed     time.Time
 	needEmergency bool
@@ -218,6 +221,9 @@ func cell(service, source string) string { return service + " " + source }
 // tick은 무수신 시간을 넘긴 감시 칸을 찾는다. 메시지가 하나도 오지 않아도 부른다.
 func (m *monitor) tick(now time.Time) error {
 	if err := m.inspectWitness(now); err != nil {
+		return err
+	}
+	if err := m.drainLogs(now); err != nil {
 		return err
 	}
 	m.forget(now)
