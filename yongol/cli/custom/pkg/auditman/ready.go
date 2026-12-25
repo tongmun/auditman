@@ -96,10 +96,12 @@ func (s *server) verify(ctx context.Context, msg tongmun.Message) error {
 		return s.client.Ack(limited, msg)
 	}
 	data, _ := json.Marshal(struct {
-		Synthetic bool   `json:"synthetic"`
-		Status    string `json:"status"`
-		Message   string `json:"message"`
-	}{false, "ready", msg.ID})
+		Synthetic  bool   `json:"synthetic"`
+		Status     string `json:"status"`
+		Message    string `json:"message"`
+		ManagePage bool   `json:"roleman_manage_page_200"`
+		ReadState  bool   `json:"roleman_read_state_200"`
+	}{Synthetic: false, Status: "ready", Message: msg.ID, ManagePage: true, ReadState: true})
 	reply := tongmun.Message{Topic: topicIncident, ID: "auditman-" + digest(msg.Publisher, msg.ID), Kind: "report",
 		OccurredAt: msg.OccurredAt, Subject: "auditman", Payload: data,
 		ReplyTo: &tongmun.MessageRef{Publisher: msg.Publisher, ID: msg.ID}}

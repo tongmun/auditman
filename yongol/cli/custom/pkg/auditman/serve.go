@@ -172,7 +172,9 @@ func dial(ctx context.Context) (*tongmun.Client, error) {
 	client, err := tongmun.Connect(limited, tongmun.Config{
 		URL: os.Getenv("TONGMUN_CLIENT_URL"), Instance: os.Getenv("TONGMUN_CLIENT_INSTANCE"),
 		Publish: []string{topicIncident}, Subscribe: []string{topicObserved},
-		RootCAs: roots, ClientCertificate: &cert,
+		// 필수 관측은 전량 받는다. 재등록할 때도 이 인스턴스의 선택 조건을 비운다.
+		SubscriptionRules: []tongmun.SubscriptionRule{},
+		RootCAs:           roots, ClientCertificate: &cert,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("MsgMan에 접속하지 못했습니다: %w", err)

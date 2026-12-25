@@ -69,15 +69,26 @@ func TestPrivateReadiness(t *testing.T) {
 		}
 	}
 	if _, err := cfg.read(); err == nil {
-		t.Fatal("필수 실측 다섯 항목 생략 허용")
+		t.Fatal("필수 실측 일곱 항목 생략 허용")
 	}
-	proof := fields{"front_home_200": true, "decision_connected": true, "trman_catalog_200": true, "gateman_enforcing": true, "admin_authenticated": true, "down": false}
-	update := func() {
+	proof := fields{"front_home_200": true, "decision_connected": true, "trman_catalog_200": true, "roleman_manage_page_200": true, "roleman_read_state_200": true, "gateman_enforcing": true, "admin_authenticated": true, "down": false}
+	writeProbe := func() {
 		path := filepath.Join(cfg.EvidenceDir, "probe.json")
 		data, _ := json.Marshal(fields{"synthetic": false, "at": stamp(now), "rows": []fields{proof}})
 		if os.Chmod(path, 0600) != nil || os.WriteFile(path, data, 0600) != nil || os.Chmod(path, 0400) != nil {
 			t.Fatal("모의 증거 쓰기 실패")
 		}
+	}
+	for _, key := range []string{"roleman_manage_page_200", "roleman_read_state_200"} {
+		delete(proof, key)
+		writeProbe()
+		if _, err := cfg.read(); err == nil {
+			t.Fatalf("실측 %s 누락 허용", key)
+		}
+		proof[key] = true
+	}
+	update := func() {
+		writeProbe()
 		m.mustTick(t, time.Now())
 		if err := m.save(); err != nil {
 			t.Fatal(err)
@@ -139,24 +150,40 @@ func TestPrivateReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
-	b.mu.Lock()
-	b.queue = append(b.queue, fields{"type": "delivery", "version": 1, "publisher": req.Publisher, "topic": req.Topic, "subject": req.Subject, "kind": req.Kind, "recipient": to, "id": id, "occurred_at": stamp(now), "payload": req.Payload})
-	b.next()
-	b.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	received, err := c.Receive(ctx)
-	if err != nil {
-		t.Fatal(err)
+	verify := func(id string) {
+		t.Helper()
+		b.mu.Lock()
+		b.queue = append(b.queue, fields{"type": "delivery", "version": 1, "publisher": req.Publisher, "topic": req.Topic, "subject": req.Subject, "kind": req.Kind, "recipient": to, "id": id, "occurred_at": stamp(now), "payload": req.Payload})
+		b.next()
+		b.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		received, err := c.Receive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.verify(ctx, received); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := s.verify(ctx, received); err != nil {
-		t.Fatal(err)
+	for i, key := range []string{"roleman_manage_page_200", "roleman_read_state_200"} {
+		proof[key] = false
+		writeProbe()
+		rejected := fmt.Sprintf("%032x", i+1)
+		verify(rejected)
+		b.want("ack " + rejected)
+		if s.ready != nil || s.healthy(time.Now()) {
+			t.Fatalf("%s 실패 뒤 준비 상태 유지", key)
+		}
+		proof[key] = true
 	}
+	writeProbe()
+	verify(id)
 	b.want("reply ready", "ack "+id)
 	b.mu.Lock()
 	reply := b.accepted["auditman-"+digest(req.Publisher, id)]
 	b.mu.Unlock()
-	if !reflect.DeepEqual(reply["reply_to"], fields{"id": id, "publisher": req.Publisher}) || !reflect.DeepEqual(reply["payload"], fields{"synthetic": false, "status": "ready", "message": id}) {
+	if !reflect.DeepEqual(reply["reply_to"], fields{"id": id, "publisher": req.Publisher}) || !reflect.DeepEqual(reply["payload"], fields{"synthetic": false, "status": "ready", "message": id, "roleman_manage_page_200": true, "roleman_read_state_200": true}) {
 		t.Fatal("검증 회신 범위 오류")
 	}
 	s.hangUp()
@@ -358,6 +385,9 @@ func (b *bus) handle(conn *websocket.Conn, f fields) bool {
 	defer b.mu.Unlock()
 	switch f["type"] {
 	case "register":
+		if !reflect.DeepEqual(f["subscription_rules"], []any{}) || !reflect.DeepEqual(f["subscribe"], []any{topicObserved}) {
+			b.t.Error("필수 감사는 재접속 때도 audit.observed 전량 구독과 빈 선택 규칙을 명시해야 합니다")
+		}
 		b.conn, b.held, b.register = conn, false, f
 		b.write(fields{"type": "registered", "version": 1, "instance": f["instance"]})
 		b.next()

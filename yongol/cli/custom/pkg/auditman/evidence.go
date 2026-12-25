@@ -63,12 +63,14 @@ type probe struct {
 	Down bool `json:"down"`
 }
 type liveProbe struct {
-	Down     bool `json:"down"`
-	Front    bool `json:"front_home_200"`
-	Decision bool `json:"decision_connected"`
-	Catalog  bool `json:"trman_catalog_200"`
-	Gate     bool `json:"gateman_enforcing"`
-	Admin    bool `json:"admin_authenticated"`
+	Down       bool `json:"down"`
+	Front      bool `json:"front_home_200"`
+	Decision   bool `json:"decision_connected"`
+	Catalog    bool `json:"trman_catalog_200"`
+	ManagePage bool `json:"roleman_manage_page_200"`
+	ReadState  bool `json:"roleman_read_state_200"`
+	Gate       bool `json:"gateman_enforcing"`
+	Admin      bool `json:"admin_authenticated"`
 }
 type confirmation struct {
 	Incident string `json:"incident"`
@@ -232,5 +234,5 @@ func (c auditConfig) checkProbe() (time.Time, bool, bool, error) {
 		return time.Time{}, false, false, errInput
 	}
 	p := doc.Rows[0]
-	return at, p.Down, p.Front && p.Decision && p.Catalog && p.Gate && p.Admin, nil
+	return at, p.Down, p.Front && p.Decision && p.Catalog && p.ManagePage && p.ReadState && p.Gate && p.Admin, nil
 }

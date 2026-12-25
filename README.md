@@ -16,13 +16,13 @@
 
 내부 준비 검사는 TCP 8081을 쓴다. MsgMan에 등록한 뒤 감시하는 각 서비스에서 허용된 동작을 확인하고, 최근 발행의 기대 대상 중 철회되지 않은 수신자의 인수를 독립 대조해야 한다. 서비스별 `silence`와 원장의 `grace` 이내로 관측이 갱신되어야 한다. 감시 공백, 미정산 전달 이상, 미발송 보고, 저장 또는 인계 실패가 있으면 준비 상태를 내린다. TCP 검사에서 업무 데이터를 보내지 않는다.
 
-실관측의 `probe.json`에는 다음 여섯 필드만 가진 행 하나가 필요하다. `down`은 거짓이고 나머지는 모두 참이어야 한다. 독립 점검자가 같은 기준 시각에 관리자 인증, GateMan 방어 활성화, FrontMan의 `/api/front/home` 200과 `decisionStatus=connected`, TRMan의 `/api/trman/catalog` 200을 확인한 결과다. 감사맨이 관리자 계정으로 직접 요청하지 않는다.
+실관측의 `probe.json`에는 다음 여덟 필드만 가진 행 하나가 필요하다. `down`은 거짓이고 나머지는 모두 참이어야 한다. 독립 점검자가 같은 기준 시각에 관리자 인증, GateMan 방어 활성화, FrontMan의 `/api/front/home` 200과 `decisionStatus=connected`, TRMan의 `/api/trman/catalog` 200과 두 RoleMan 접근을 확인한 결과다. 통문에서 MFA를 마친 관리자 세션과 RoleMan mTLS를 통해 승인된 `ManagePage`(`GET /roleman/`)와 `ReadState`(`GET /api/roleman/state`) 모두 200이고 실제 관리 화면과 유효한 상태를 각각 반환해야 한다. 공개 화면이나 로그인 응답은 제외하며 화면, 상태 본문, 세션은 전달하지 않는다. 감사맨이 관리자 계정으로 직접 요청하지 않는다.
 
 ```json
-{"down":false,"front_home_200":true,"decision_connected":true,"trman_catalog_200":true,"gateman_enforcing":true,"admin_authenticated":true}
+{"down":false,"front_home_200":true,"decision_connected":true,"trman_catalog_200":true,"roleman_manage_page_200":true,"roleman_read_state_200":true,"gateman_enforcing":true,"admin_authenticated":true}
 ```
 
-`verify-bootstrap`은 무작위 소문자 16진수 32자리 ID로 20초 이내에 `audit.observed` 명령을 보낸다. `recipient`와 `subject`는 `auditman`이고 내용은 `{"synthetic":false,"source":"runtime","service":"auditman","action":"heartbeat"}`이다. 성공할 때만 `reply_to`로 원요청을 지정해 `{"synthetic":false,"status":"ready","message":"요청 ID"}`를 돌려준다. 별도 운영자 보고와 식별자를 섞지 않는다.
+`verify-bootstrap`은 무작위 소문자 16진수 32자리 ID로 20초 이내에 `audit.observed` 명령을 보낸다. `recipient`와 `subject`는 `auditman`이고 내용은 `{"synthetic":false,"source":"runtime","service":"auditman","action":"heartbeat"}`이다. 성공할 때만 `reply_to`로 원요청을 지정해 `{"synthetic":false,"status":"ready","message":"요청 ID","roleman_manage_page_200":true,"roleman_read_state_200":true}`를 돌려준다. 별도 운영자 보고와 식별자를 섞지 않는다.
 
 ## 비공개 설치 입력
 
@@ -53,7 +53,23 @@
 
 MsgMan에서 이 인스턴스에 `audit.observed` 구독과 `audit.incident` 발행 권한을 승인해야 한다.
 
+감사맨은 첫 등록과 재접속 때 `subscription_rules: []`를 명시해 자기 인스턴스의 선택 조건을 해제한다. 승인된 `audit.observed` 배달은 생존 신호와 검증 요청, 형식 위반과 미승인 출처의 관측까지 받아야 한다. 발행자와 계약 검증은 수신 후 감사맨이 맡는다. 다른 수신자에게 지정된 메시지나 권한 밖의 주제는 받지 않는다.
+
 `TONGMUN_CLIENT_URL`은 통문 SDK가 읽는 기존 환경변수다. 주소는 내부 MsgMan Service의 `wss://<서비스 DNS>:<포트>/ws`로 지정한다. 클라이언트는 이 주소 하나에 직접 접속한다. 통문이나 GateMan으로 우회하거나 파드별로 연결하지 않는다. 실제 대상 서비스의 신원은 설정한 주소, 신뢰 CA와 서버 인증서 검증에 달려 있다.
+
+## 다른 파드 관측과 로그 연동안
+
+감사맨은 현재 Kubernetes API를 직접 조회하지 않는다. 서비스 계정 토큰 자동 마운트는 꺼져 있다. 아래 인가와 로그 연결은 공급자와 합의할 연동 조건이며 현 설치판에서 집행 중인 기능으로 간주하지 않는다.
+
+1. 관측 공급자는 실제 namespace, 대상 워크로드, 관측 종류와 허용 범위를 확인한다. 공급자 자신의 mTLS 신원으로 RoleMan의 내부 `POST /v1/authorize`를 호출한다. 주체는 `tomun/auditman`이며 실제 승인 세대와 범위를 고정한 자원에 대해 관측은 `observe`, 로그 열람은 `read`로 판정한다. 요청과 일치하는 명시적 허용을 매번 확인한다. 세대 불명, 거부, 판정 실패에는 자료를 내주지 않는다.
+2. Kubernetes API를 쓰는 수집자는 자신의 서비스 계정에 대상과 동작이 허용된 경우에만 읽는다. RoleMan의 허용으로 Kubernetes RBAC를 넓히지 않는다. 기존 관측에는 namespace와 승인 세대가 없으므로 공급자가 확인한 최소 요약만 감사맨에 지정 전달한다. 주제 구독과 선택 규칙은 대상별 접근 허가를 대신하지 않는다.
+3. LogMan의 내부 실시간 로그는 보조 정보원이다. 로그 원문과 비밀을 감사 메시지에 넣지 않는다. 공백은 증거 부족으로 남기고, 로그 수신을 센서 생존 신호나 정상 동작으로 세지 않는다. 로그로 MsgMan 접수·승인·인수 원장 또는 별도 점검자의 증거를 채우지 않는다. 공급자 장애 중에도 기존 독립 대조와 긴급 인계를 계속한다.
+
+첫 로그 연동 범위는 namespace와 워크로드 이름이 서비스명과 같은 대상이다. LogMan은 내부 mTLS `GET /v1/tail`에서 감사맨의 인증서 신원을 확인한다. 로컬 허용 목록과 RoleMan의 `log/<namespace>/<workload>/live` 열람 허가가 모두 필요하다. 스트림 시작 시와 이후 최대 60초마다 LogMan이 재판정하며 갱신 실패 시 전달을 중단한다. 수신 범위는 표준 필드 최대 10개, 분당 최대 200건이다. 감사맨은 LogMan의 RoleMan 호출 자격 증명을 받지 않는다.
+
+설치 명세의 LogMan 송신 허용 대상은 `logman` 네임스페이스 안에서 `app.kubernetes.io/name=logman`인 파드의 TCP 8443뿐이다. 예정 주소는 `https://logman.logman.svc:8443/v1/tail`이다. 로그 수신기는 아직 연결하지 않았다.
+
+사건의 `service`와 `version`은 관측 대상 서비스명과 배포 버전이다. 승인 세대를 나타내지 않는다. RoleMan은 사건을 재검토 계기로 삼을 수 있으나 실제 등록 주체와 현재 권한은 독립적으로 확인해야 한다.
 
 ## MsgMan 독립 감사
 
