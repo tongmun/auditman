@@ -1,0 +1,162 @@
+package auditman
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	tm "github.com/tangine/tangine/go/pkg/tangine"
+	"github.com/tongmun/tongmun/go/pkg/tongmun"
+)
+
+const (
+	requestLimit = 15 * time.Second
+	// tickEvery는 메시지가 없을 때 공백을 확인하는 간격이다.
+	tickEvery  = time.Second
+	retryAfter = 5 * time.Second
+)
+
+// Serve는 관측을 계속 받아 판정하고 보고한다. 통문에 닿지 않아도 떠서 공백을 재고, 닿으면 밀린 보고를 보낸다.
+func Serve(c tm.Context, _ tm.Backing) error {
+	// Kubernetes는 파드를 내릴 때 SIGTERM을 보낸다.
+	ctx, cancel := signal.NotifyContext(tm.GoContext(c), syscall.SIGTERM)
+	defer cancel()
+	path := os.Getenv("AUDITMAN_BASELINE")
+	base, err := readBaseline(path)
+	if err != nil {
+		return err
+	}
+	m, err := openMonitor(os.Getenv("AUDITMAN_STATE"), base)
+	if err != nil {
+		return err
+	}
+	s := &server{monitor: m, log: log.New(os.Stderr, "auditman: ", log.LstdFlags)}
+	s.run(ctx)
+	return nil
+}
+
+type server struct {
+	monitor *monitor
+	client  *tongmun.Client
+	log     *log.Logger
+}
+
+func (s *server) run(ctx context.Context) {
+	defer s.hangUp()
+	for ctx.Err() == nil {
+		err := s.step(ctx)
+		if err == nil || ctx.Err() != nil {
+			continue
+		}
+		s.log.Printf("%v. 5초 뒤 다시 합니다", err)
+		s.hangUp()
+		select {
+		case <-ctx.Done():
+		case <-time.After(retryAfter):
+		}
+	}
+}
+
+func (s *server) hangUp() {
+	if s.client != nil {
+		s.client.Close()
+		s.client = nil
+	}
+}
+
+// step은 공백을 재고, 밀린 보고를 보내고, 관측을 한 건까지 처리한다. 공백은 접속보다 먼저 재므로 끊겨 있어도 찾는다.
+func (s *server) step(ctx context.Context) error {
+	if err := s.monitor.tick(time.Now()); err != nil {
+		return err
+	}
+	if err := s.monitor.save(); err != nil {
+		return err
+	}
+	if s.client == nil {
+		client, err := dial(ctx)
+		if err != nil {
+			return err
+		}
+		s.client = client
+		s.log.Print("통문에 접속했습니다")
+	}
+	if err := s.flush(ctx); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, tickEvery)
+	msg, err := s.client.Receive(wait)
+	cancel()
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("관측을 받지 못했습니다: %w", err)
+	}
+	if err := s.monitor.observe(msg, time.Now()); err != nil {
+		return err
+	}
+	if err := s.monitor.save(); err != nil {
+		return err
+	}
+	// 보고가 모두 접수된 뒤에만 확인한다. 그 전에 끊기면 통문이 관측을 다시 보낸다.
+	if err := s.flush(ctx); err != nil {
+		return err
+	}
+	limited, cancel := context.WithTimeout(ctx, requestLimit)
+	defer cancel()
+	if err := s.client.Ack(limited, msg); err != nil {
+		return fmt.Errorf("관측을 확인하지 못했습니다: %w", err)
+	}
+	return nil
+}
+
+// flush는 밀린 보고를 순서대로 발행한다. 상태에 적은 보고만 보낸다.
+func (s *server) flush(ctx context.Context) error {
+	for len(s.monitor.state.Outbox) > 0 {
+		o := s.monitor.state.Outbox[0]
+		limited, cancel := context.WithTimeout(ctx, requestLimit)
+		err := s.client.Publish(limited, tongmun.Message{
+			ID: o.ID, Topic: topicIncident, Subject: o.Subject, OccurredAt: o.OccurredAt, Payload: o.Payload,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("사건을 보고하지 못했습니다: %w", err)
+		}
+		s.monitor.sent()
+		if err := s.monitor.save(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dial은 TONGMUN_CLIENT_* 환경변수로 통문에 상호 TLS로 접속한다.
+func dial(ctx context.Context) (*tongmun.Client, error) {
+	ca, err := os.ReadFile(os.Getenv("TONGMUN_CLIENT_CA_FILE"))
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		return nil, errors.New("통문 서버 CA를 읽지 못했습니다")
+	}
+	cert, err := tls.LoadX509KeyPair(os.Getenv("TONGMUN_CLIENT_CERT_FILE"), os.Getenv("TONGMUN_CLIENT_KEY_FILE"))
+	if err != nil {
+		return nil, errors.New("통문 클라이언트 인증서를 읽지 못했습니다")
+	}
+	limited, cancel := context.WithTimeout(ctx, requestLimit)
+	defer cancel()
+	client, err := tongmun.Connect(limited, tongmun.Config{
+		URL: os.Getenv("TONGMUN_CLIENT_URL"), Instance: os.Getenv("TONGMUN_CLIENT_INSTANCE"),
+		Publish: []string{topicIncident}, Subscribe: []string{topicObserved},
+		RootCAs: roots, ClientCertificate: &cert,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("통문에 접속하지 못했습니다: %w", err)
+	}
+	return client, nil
+}

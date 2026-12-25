@@ -1,0 +1,116 @@
+# AuditMan
+
+웹서비스 파드에서 실제로 일어난 활동을 운영자가 적은 기준과 대조해, 설명되지 않는 활동과 감시가 끊긴 구간을 [통문](../tongmun)으로 보고한다. 쿠버토문도 같은 방법으로 감시한다.
+
+지금은 합성 관측만 받는다. 관찰과 보고만 하며 파드를 멈추거나 격리하지 않는다. 센서를 설치하거나 Falco·Kubernetes 감사 로그를 직접 읽지도 않는다.
+
+## 명령
+
+| 명령 | 하는 일 |
+|---|---|
+| `auditman serve` | 통문에서 `audit.observed`를 계속 받아 판정하고 `audit.incident`를 발행한다 |
+| `auditman observe <JSON>` | 합성 관측 한 건을 판정해 출력한다. 통문에 연결하거나 저장하지 않는다 |
+
+| 환경변수 | 뜻 |
+|---|---|
+| `AUDITMAN_BASELINE` | 신뢰할 수 있는 운영자가 감시 대상, 버전별 기준, 승인한 배포를 적은 YAML 파일. 읽기 전용으로 제공한다. 시작할 때 한 번만 읽으므로 승인 내용 변경 뒤 다시 시작한다 |
+| `AUDITMAN_STATE` | `serve`의 상태 파일. 없으면 만든다. 재시작 뒤에도 남는 곳에 두고 한 프로세스만 쓴다 |
+| `TONGMUN_CLIENT_URL`, `_INSTANCE`, `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE` | 통문 접속. 상호 TLS(`wss`)만 쓴다 |
+
+통문에서 이 인스턴스에 `audit.observed` 구독과 `audit.incident` 발행 권한을 승인해야 한다.
+
+## 기준 파일
+
+```yaml
+services:
+  - name: web-demo
+    publishers: {runtime: sensor-runtime, kubernetes: sensor-kubernetes}
+    silence: 5m
+    versions:
+      1.0.0:
+        exec: [doc-converter]
+        connect: ["db.demo:5432"]
+approvals:
+  - service: web-demo
+    version: 1.1.0
+    target: web-demo
+    action: deploy
+    object: web-demo
+    actor: deployer
+    from: 2026-01-02T03:00:00Z
+    until: 2026-01-02T04:00:00Z
+```
+
+- `publishers`: 출처마다 관측을 맡긴 통문 인스턴스. 적은 출처만 감시한다. `runtime`은 런타임 센서, `kubernetes`는 Kubernetes 감사 로그다. 한 출처가 다른 출처를 대신하지 않는다.
+- `silence`: 허용하는 무수신 시간. 1초 이상. 수집기의 생존 신호 간격보다 길게 잡는다.
+- `versions`: 버전마다 정상으로 보는 `exec`, `connect`, `write`의 대상. 배포는 여기에 적을 수 없다.
+- `approvals`: 승인한 활동 한 건씩. 대상(서비스, 버전, `target`, `object`), 행동, 주체, 시간(`from` 이상 `until` 미만)이 모두 같아야 설명으로 인정한다. 관측이 스스로 승인을 주장하면 계약 위반이다.
+
+## 배포본과 저장 자료 감사
+
+용골의 `yongl audit SPECS ROOT --out FILE`로 만든 `yongol-audit/v1` 파일은 감사 대상과 분리해 보관한다. 서비스의 `publishers`에 `integrity`를 맡은 통문 인스턴스를 지정한다. 같은 서비스에 `baseline_path`로 기준 파일 경로를, `baseline_sha256`으로 독립적인 배포 승인 절차에서 확보한 파일 전체의 SHA-256 소문자 64자리 값을 적는다. 관측 발행자가 두 값을 정할 수 없도록 한다. 기준 파일이 없거나 해시·서비스·버전이 다르면 확인 불가다. 배열의 `null`은 미확정이며 빈 목록은 허용 항목이 없다는 뜻이다.
+
+```json
+{"synthetic":true,"source":"integrity","service":"web-demo","action":"file_check","version":"1.0.0","target":"web-demo-1","object":"bin/web","actor":"reader","evidence":"sensor-1","detail":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+```
+
+[무결성 정책](yongol/cli/services/policy/Integrity.md)의 대조 대상은 관측의 `object`다. `target`은 파드나 워크로드를 가리킨다. 파일 경로와 해시, DB 구조와 권한, 프로세스와 연결, 쓰기 경로와 보안 설정을 대조하고 사건에 고정된 사유 `reason`을 남긴다. 원래의 `detail`과 `object`는 보고하지 않는다. 불변 파일의 해시 불일치와 삭제는 작업 승인이 있어도 보고한다. 대량 변경은 센서가 짧은 시간의 변화를 집계해 `bulk_change`로 보낸다. 변경 파일 수와 확장자가 달라진 수를 대조하고 승인 작업을 구분한다. 이 징후만으로 랜섬웨어 감염을 확정하지 않는다.
+
+서비스의 `stored_xss_enabled`는 기본값과 자체 운영값이 모두 `false`다. `stored_xss`에는 본문이나 `detail`을 보내지 않는다. 꺼진 동안 본문 조회·수집·대기열 등록·파싱·정기 검사를 하지 않는다. `observe`는 `skipped`를 돌려주고 `serve`는 사건이나 정상 관측을 기록하지 않고 수신만 확인한다. 켠 경우에도 신뢰 기준의 `user_input`으로 확인된 열만 검사한다. 현재 합성 시험에서만 본문 공급자를 연결하며, 공급자가 없으면 확인 불가다. 실행 없이 정적으로 분류하므로 출력 화면에서 스크립트가 내용을 다시 조립한 결과는 판정할 수 없다.
+
+## 관측 `audit.observed`
+
+관측한 시각은 메시지의 `occurred_at`에 적는다. payload는 아래 항목만 받는다.
+
+```json
+{"synthetic":true,"source":"runtime","service":"web-demo","action":"exec","version":"1.0.0","target":"web-demo-1","object":"doc-converter","actor":"web","evidence":"falco-1"}
+```
+
+- `runtime`의 `action`은 `exec`, `connect`, `write`이고 `kubernetes`는 `deploy`다. `evidence`는 센서 쪽 원본 기록의 번호다.
+- 활동이 없을 때도 수집기는 `{"synthetic":true,"source":"runtime","service":"web-demo","action":"heartbeat"}`를 보낸다. 이것으로 조용한 서비스와 끊긴 감시를 구분한다.
+- 일반 식별자는 공백, `=`, `@`가 없는 128자 이내다. 무결성 관측의 파일·대량 변경·프로세스 경로는 4,096바이트까지 받는다. 식별자 꼴의 비밀까지 걸러내지는 못하므로 수집기가 명령줄, 환경변수, 인증 정보, 문서 내용을 빼고 보내야 한다.
+- 지금보다 1분 넘게 앞선 시각은 받지 않는다. 미래의 관측은 공백을 가린다.
+
+## 사건 `audit.incident`
+
+| `kind` | 뜻 |
+|---|---|
+| `unexplained` | 기준이나 승인으로 설명되지 않는 활동 |
+| `unversioned` | 버전·기준·대조 자료가 확인되지 않는 활동 |
+| `untrusted` | 그 서비스와 출처를 맡지 않은 발행자의 메시지 |
+| `malformed` | 등록된 발행자가 보낸, 계약을 어긴 메시지 |
+| `gap` | 무수신 시간을 넘긴 감시 공백 |
+
+- `status`는 처음이면 `open`, 같은 사건의 새 근거면 `repeated`, 공백 뒤 관측이 다시 들어오면 `recovered`다. 이어지는 보고는 `incident` 번호가 같다. `recovered`는 공백 동안 아무 일이 없었다는 뜻이 아니다. 활동 사건을 종결하는 보고는 없다.
+- `object`는 싣지 않는다. `evidence`로 센서의 원본을 찾는다. `untrusted`와 `malformed`에는 발행자와 메시지 ID만 싣는다.
+- 보고가 통문에 접수된 뒤에만 관측을 `ack`한다. 도중에 끊기면 통문이 관측을 다시 배달하고, 이미 보고한 근거는 다시 보고하지 않는다. 메시지 ID가 달라도 내용, 근거 번호, 시각이 같으면 같은 근거다. 근거는 7일 동안 기억한다.
+- 공백은 관측이 오지 않아도 타이머로 찾는다. 통문과 끊긴 동안의 공백은 상태 파일에 적었다가 접속하면 보낸다. AuditMan 자신이 꺼져 있던 구간도 다음 관측에서 드러난다. 받은 시각이 아니라 관측한 시각으로 재므로 밀린 옛 관측은 공백을 닫지 않는다.
+- AuditMan이 멈춰 있는 동안에는 아무 보고도 나가지 않는다. AuditMan이 살아 있는지는 밖에서 따로 보아야 한다.
+- 현재 상태 파일은 합성 시험용이다. 상태를 잃으면 공백과 중복 기록도 잃는다. 근거 건수 상한이 없고 저장할 때 전체를 다시 쓰므로 다량의 관측을 받기 전 보관 비용을 검증해야 한다. 서비스마다 배포 기준 한 버전을 지정하며 교체 중 다른 버전은 확인 불가로 남긴다.
+
+[관측](yongol/cli/services/policy/Observation.md), [승인한 배포](yongol/cli/services/policy/Approval.md), [감시 공백](yongol/cli/services/policy/Coverage.md), [무결성](yongol/cli/services/policy/Integrity.md) 판정은 Tangdown 정책이 맡는다.
+
+## 생성과 검증
+
+용골 명세가 원본이다. 생성한 코드는 고치지 않는다. `yongl gen`은 출력 폴더를 비우므로 새 폴더에만 쓴다.
+
+```sh
+ulimit -v 8000000
+timeout 60 yongl check yongol &&
+test ! -e artifacts &&
+timeout 200 yongl gen yongol artifacts &&
+(cd artifacts/backend && timeout 120 go build -o ../auditman ./cmd/auditman && timeout 300 go test -race ./pkg/auditman)
+```
+
+시험은 상호 TLS를 쓰는 모의 통문을 프로세스 안에 띄우고 실제 통문 SDK로 접속한다. 운영 통문이나 클러스터에는 연결하지 않는다.
+
+## 합성 시험
+
+위의 기준 파일을 `baseline.yaml`로 저장하고 실행한다. 실제 관측은 넣지 않는다.
+
+```sh
+ulimit -v 8000000
+AUDITMAN_BASELINE=baseline.yaml timeout 10 artifacts/auditman observe '{"publisher":"sensor-runtime","id":"demo-1","occurred_at":"2026-01-02T03:30:00Z","payload":{"synthetic":true,"source":"runtime","service":"web-demo","action":"exec","version":"1.0.0","target":"web-demo-1","object":"sh","actor":"web","evidence":"falco-1"}}'
+```
+
+`{"judgment":"unexplained"}`가 나온다. 판정의 뜻은 [합성 관측 판정](yongol/cli/services/audit/Observe.md)에 있다.

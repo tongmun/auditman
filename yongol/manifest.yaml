@@ -1,0 +1,13 @@
+apiVersion: yongol/v1
+kind: Project
+metadata:
+  name: auditman
+  version: "0.1.0"
+  description: 파드의 합성 관측을 기준과 대조해 침해 징후와 감시 공백을 보고한다.
+roles: []
+backend:
+  module: auditman
+  controller: opencli
+  tangdown: ko
+frontend:
+  enabled: false

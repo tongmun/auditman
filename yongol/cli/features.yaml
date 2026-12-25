@@ -1,0 +1,13 @@
+features:
+  - id: audit
+    name: 관측 감사
+    desc: 합성 관측을 기준과 대조하고 설명되지 않는 활동과 감시 공백을 보고한다.
+    ops:
+      - op: Serve
+        path: auditman serve
+        desc: 통문에서 관측을 계속 받아 판정하고 사건을 통문에 보고한다.
+        public: true
+      - op: Observe
+        path: auditman observe
+        desc: 합성 관측 한 건을 통문에 연결하지 않고 판정한다.
+        public: true

@@ -1,0 +1,360 @@
+package auditman
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	tm "github.com/tangine/tangine/go/pkg/tangine"
+)
+
+// 실제 통문 SDK가 합성 관측을 받아 독립 기준과 대조하고 보고한 뒤 확인한다.
+func TestServeIntegrity(t *testing.T) {
+	hash := strings.Repeat("1", 64)
+	doc := fmt.Sprintf(`{"format":"yongol-audit/v1","service":"web-demo","version":"1.0.0","files":[{"path":"bin/web","sha256":"%s"}],"database":null,"user_input":null,"egress":null,"writable":[],"processes":null,"security":null,"image_digest":null,"admin_roles":null}`, hash)
+	path := filepath.Join(t.TempDir(), "signed-reference.json")
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setup := fmt.Sprintf(`
+services:
+  - name: web-demo
+    publishers: {integrity: sensor-integrity}
+    silence: 1h
+    baseline_path: "%s"
+    baseline_sha256: "%x"
+`, path, sha256.Sum256([]byte(doc)))
+	b := startBus(t, setup)
+	stop := serving(t)
+	now := time.Now()
+	b.deliver("sensor-integrity", "off", now, activity(fields{"source": "integrity", "action": "stored_xss", "object": "blog.public.posts.body"}))
+	b.deliver("sensor-integrity", "same", now, activity(fields{"source": "integrity", "action": "file_check", "object": "bin/web", "detail": fields{"sha256": hash}}))
+	b.deliver("sensor-integrity", "diff", now, activity(fields{"source": "integrity", "action": "file_change", "object": "bin/web", "detail": fields{"sha256": strings.Repeat("2", 64)}}))
+	b.want("ack off", "ack same", "publish unexplained open", "ack diff")
+	stop()
+	b.quiet()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, f := range b.accepted {
+		p := f["payload"].(map[string]any)
+		raw, _ := json.Marshal(p)
+		if p["reason"] == nil || strings.Contains(string(raw), "bin/web") || strings.Contains(string(raw), strings.Repeat("2", 64)) {
+			t.Fatal("사건 근거 누락 또는 관측 원문 노출")
+		}
+	}
+}
+
+// bus는 시험에서만 쓰는 모의 통문이다. 상호 TLS, 미확인 배달 한 건, 재접속 뒤의 재배달,
+// 같은 ID의 다른 내용 거절을 통문의 계약대로 흉내 낸다.
+type bus struct {
+	t      *testing.T
+	events chan string // "publish 종류 상태"와 "ack ID"를 온 순서대로 담는다
+
+	mu       sync.Mutex
+	queue    []fields // ack하지 않은 배달
+	conn     *websocket.Conn
+	held     bool
+	accepted map[string]fields
+	fault    string // 다음 publish 하나에 낼 장애. "끊김"은 저장한 뒤 응답 없이 끊는다
+	register fields
+}
+
+func (b *bus) deliver(publisher, id string, at time.Time, payload fields) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.queue = append(b.queue, fields{"type": "delivery", "version": 1, "publisher": publisher, "id": id,
+		"topic": topicObserved, "occurred_at": at.UTC().Format(time.RFC3339Nano), "subject": "synthetic", "payload": payload})
+	b.next()
+}
+
+// next는 b.mu를 잡고 부른다.
+func (b *bus) next() {
+	if b.conn != nil && !b.held && len(b.queue) > 0 {
+		b.held = true
+		b.write(b.queue[0])
+	}
+}
+
+func (b *bus) write(f fields) {
+	data, _ := json.Marshal(f)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (b *bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	for {
+		_, data, err := conn.Read(r.Context())
+		var f fields
+		if err != nil || json.Unmarshal(data, &f) != nil {
+			break
+		}
+		if !b.handle(conn, f) {
+			break
+		}
+	}
+	b.mu.Lock()
+	if b.conn == conn {
+		b.conn = nil
+	}
+	b.mu.Unlock()
+}
+
+// handle은 연결을 이어 갈지 알려 준다.
+func (b *bus) handle(conn *websocket.Conn, f fields) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch f["type"] {
+	case "register":
+		b.conn, b.held, b.register = conn, false, f
+		b.write(fields{"type": "registered", "version": 1, "instance": f["instance"]})
+		b.next()
+	case "publish":
+		id := f["id"].(string)
+		fault := b.fault
+		b.fault = ""
+		if old, ok := b.accepted[id]; fault == "거절" || ok && !reflect.DeepEqual(old, f) {
+			b.events <- "거절"
+			b.write(fields{"type": "error", "version": 1, "code": "message_conflict"})
+			return true
+		}
+		if _, ok := b.accepted[id]; !ok {
+			p := f["payload"].(map[string]any)
+			b.events <- "publish " + p["kind"].(string) + " " + p["status"].(string)
+		}
+		b.accepted[id] = f
+		if fault == "끊김" {
+			return false
+		}
+		b.write(fields{"type": "accepted", "version": 1, "instance": f["publisher"], "publisher": f["publisher"], "id": id})
+	case "ack":
+		if !b.held || b.queue[0]["id"] != f["id"] || b.queue[0]["publisher"] != f["publisher"] {
+			b.t.Errorf("배달하지 않은 메시지의 ack")
+			return false
+		}
+		b.events <- "ack " + f["id"].(string)
+		b.queue, b.held = b.queue[1:], false
+		b.write(fields{"type": "acked", "version": 1, "publisher": f["publisher"], "id": f["id"]})
+		b.next()
+	default:
+		b.t.Errorf("모르는 종류 %v", f["type"])
+	}
+	return true
+}
+
+func (b *bus) want(events ...string) {
+	b.t.Helper()
+	for _, want := range events {
+		select {
+		case got := <-b.events:
+			if got != want {
+				b.t.Fatalf("통문이 받은 것 = %q, 기대 = %q", got, want)
+			}
+		case <-time.After(15 * time.Second):
+			b.t.Fatalf("%q가 오지 않음", want)
+		}
+	}
+}
+
+func (b *bus) quiet() {
+	b.t.Helper()
+	select {
+	case got := <-b.events:
+		b.t.Fatalf("더 받은 것 = %q", got)
+	default:
+	}
+}
+
+// startBus는 모의 통문을 띄우고 AuditMan의 환경변수를 임시 폴더의 합성 인증서로 채운다.
+func startBus(t *testing.T, base string) *bus {
+	t.Helper()
+	dir := t.TempDir()
+	file := func(env, name string, data []byte) {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(env, path)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 자기 서명 인증서 하나를 CA, 서버, 클라이언트에 함께 쓴다.
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "synthetic"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	b := &bus{t: t, events: make(chan string, 100), accepted: map[string]fields{}}
+	s := httptest.NewUnstartedServer(b)
+	s.Config.ErrorLog = log.New(io.Discard, "", 0)
+	s.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		ClientAuth:   tls.RequireAndVerifyClientCert, ClientCAs: pool,
+	}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+
+	file("TONGMUN_CLIENT_CA_FILE", "ca", certPEM)
+	file("TONGMUN_CLIENT_CERT_FILE", "cert", certPEM)
+	file("TONGMUN_CLIENT_KEY_FILE", "key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
+	file("AUDITMAN_BASELINE", "baseline", []byte(base))
+	t.Setenv("AUDITMAN_STATE", filepath.Join(dir, "state"))
+	t.Setenv("TONGMUN_CLIENT_URL", "wss://"+s.Listener.Addr().String()+"/ws")
+	t.Setenv("TONGMUN_CLIENT_INSTANCE", "auditman")
+	return b
+}
+
+// serving은 Serve를 띄우고 멈추는 함수를 돌려준다. 생성된 CLI처럼 취소할 수 있는 맥락을 준다.
+func serving(t *testing.T) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(struct {
+			context.Context
+			*tm.MapContext
+		}{ctx, tm.NewContext()}, nil)
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("Serve = %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("Serve가 끝나지 않음")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+const quietBaseline = `
+services:
+  - name: web-demo
+    publishers: {runtime: sensor-runtime}
+    silence: 1h
+    versions: {1.0.0: {exec: [doc-converter]}}
+`
+
+func TestServeReportsBeforeAck(t *testing.T) {
+	b := startBus(t, quietBaseline)
+	now := time.Now()
+	shell := activity(fields{"object": "sh"})
+	b.deliver("sensor-runtime", "m-1", now, activity(nil))
+	b.deliver("sensor-runtime", "m-2", now, shell)
+	stop := serving(t)
+	b.want("ack m-1", "publish unexplained open", "ack m-2")
+	b.mu.Lock()
+	r := b.register
+	b.mu.Unlock()
+	if !reflect.DeepEqual(r["publish"], []any{topicIncident}) || !reflect.DeepEqual(r["subscribe"], []any{topicObserved}) {
+		t.Errorf("등록 = %v", r)
+	}
+
+	// 통문이 보고를 저장하고 응답 전에 끊겨도, 같은 보고를 다시 보내고 재배달을 확인한다.
+	b.mu.Lock()
+	b.fault = "끊김"
+	b.mu.Unlock()
+	b.deliver("sensor-runtime", "m-3", now, activity(fields{"object": "curl"}))
+	b.want("publish unexplained open", "ack m-3")
+
+	// 보고를 거절당하면 확인하지 않는다. 다시 접속해 보고한 뒤에 확인한다.
+	b.mu.Lock()
+	b.fault = "거절"
+	b.mu.Unlock()
+	b.deliver("stranger", "m-4", now, activity(nil))
+	b.want("거절", "publish untrusted open", "ack m-4")
+
+	// 다시 시작해도 같은 관측의 재배달을 새로 보고하지 않는다.
+	stop()
+	b.deliver("sensor-runtime", "m-2", now, shell)
+	b.deliver("sensor-runtime", "m-5", now, activity(fields{"object": "sh", "evidence": "falco-2"}))
+	stop = serving(t)
+	b.want("ack m-2", "publish unexplained repeated", "ack m-5")
+	stop()
+	b.quiet()
+}
+
+// 관측이 하나도 오지 않아도 타이머가 공백을 보고한다.
+func TestServeDetectsSilence(t *testing.T) {
+	b := startBus(t, strings.Replace(quietBaseline, "1h", "2s", 1))
+	stop := serving(t)
+	b.want("publish gap open")
+	b.deliver("sensor-runtime", "h-1", time.Now(), heartbeat("web-demo", "runtime"))
+	b.want("publish gap recovered", "ack h-1", "publish gap open")
+	stop()
+	b.quiet()
+}
+
+// 통문에 닿지 않는 동안 생긴 공백도 상태에 남고, 다시 떴을 때 보고한다.
+func TestServeKeepsGapWhileDisconnected(t *testing.T) {
+	b := startBus(t, strings.Replace(quietBaseline, "1h", "1s", 1))
+	address := os.Getenv("TONGMUN_CLIENT_URL")
+	t.Setenv("TONGMUN_CLIENT_URL", "wss://127.0.0.1:1/ws")
+	stop := serving(t)
+	deadline := time.Now().Add(15 * time.Second)
+	for data := []byte(nil); !strings.Contains(string(data), `"outbox":[{`); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("끊긴 동안 공백을 적지 않음")
+		}
+		data, _ = os.ReadFile(os.Getenv("AUDITMAN_STATE"))
+	}
+	stop()
+	t.Setenv("TONGMUN_CLIENT_URL", address)
+	stop = serving(t)
+	b.want("publish gap open")
+	stop()
+	b.quiet()
+}
